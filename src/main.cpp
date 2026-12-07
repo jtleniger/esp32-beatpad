@@ -1,13 +1,16 @@
-// Peak piezo ADC recorder.
+// Beat pad firmware: piezo ADC to mock MIDI text.
 //
 // One task samples GPIO34 (ADC1 channel 6) at 4 kHz and pushes every
 // conversion into a lock-free ring; the Arduino loop keeps the maximum of each
-// 1 ms bucket and sends one CSV row per bucket. Sampling fast catches the
-// transient peak; sending slower keeps the serial link far below its limit.
-// The split exists because Serial.write() blocks once the UART TX buffer is
-// full, and a blocking write inside the sample loop would leave
-// multi-millisecond holes in the waveform. No hit detection or velocity logic
-// lives here: this firmware only records what the sensor saw.
+// 1 ms bucket, runs the hit detector on those rows, and writes one text line
+// per note-on. The sampling and serial paths stay separate because
+// Serial.write() blocks once the UART TX buffer is full, and a blocking write
+// inside the sample loop would leave holes in the waveform.
+//
+// No MIDI library is linked yet. The lines are a readable stand-in for the
+// final note-on and note-off messages:
+//   midi,note_on,ch=10,note=38,velocity=96,peak=1234,time_us=1234000
+//   midi,note_off,ch=10,note=38,velocity=0,time_us=1264000
 #include <Arduino.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -19,12 +22,13 @@
 
 #include <capture.h>
 #include <pins.h>
+#include <velocity.h>
 
 namespace {
 
-// 4 kHz conversions reduce to 1 ms peaks: about 17 bytes per row at 1000 rows
-// per second is ~17 kB/s, or ~170 kbit/s of the 460.8 kbit/s link. Raising the
-// row rate or the baud means rechecking this budget; see README.md.
+// 4 kHz conversions reduce to 1 ms peaks. Only hits go to the link now, so
+// the text output is far below the 460.8 kbit/s limit. Raising the row rate
+// still means rechecking the peak-window timing in velocity.h.
 constexpr uint32_t kSampleRateHz = 4000;
 constexpr uint32_t kRowRateHz = 1000;
 constexpr uint32_t kSerialBaud = 460800;
@@ -35,14 +39,19 @@ static_assert(kRowPeriodUs > 0, "row rate must be below 1 MHz");
 static_assert(kSampleRateHz % kRowRateHz == 0,
               "row rate must divide the sample rate");
 
+// Mock MIDI target. Channel 10 is the General MIDI drum channel. Note 38 is
+// the acoustic snare. The text label uses one-based channel numbers, which is
+// the usual convention outside the wire format.
+constexpr uint8_t kMidiChannel = 10;
+constexpr uint8_t kMidiNote = 38;
+// The detector emits a hit 6 ms after the attack. A 30 ms note leaves a gap
+// before the next allowed hit at 40 ms, so a fast roll retriggers cleanly.
+constexpr uint64_t kNoteOffDelayUs = 30000;
+
 // ~256 ms of slack at 4 kHz. Covers a scheduler hiccup without hiding a writer
 // that is permanently too slow (those become visible as overruns).
 constexpr std::size_t kRingCapacity = 1024;
 static_assert(kRingCapacity > 1, "ring needs at least two slots");
-
-// Keep one serial write short so the loop can service the counters and so a
-// partial line never straddles two writes.
-constexpr std::size_t kWriteBatchCapacity = 512;
 
 beatpad::SampleRing<kRingCapacity> gSamples;
 std::atomic<uint32_t> gOverruns{0};
@@ -93,10 +102,10 @@ void setup() {
   analogSetAttenuation(ADC_11db);  // ~0..3.1 V full scale
   pinMode(kPiezoPin, INPUT);
 
-  char header[beatpad::kHeaderCapacity];
-  const std::size_t headerLength = beatpad::formatCaptureHeader(
-      header, sizeof(header), kPiezoPin, kPiezoAdcChannel, kSampleRateHz,
-      kRowRateHz);
+  char header[beatpad::kMidiHeaderCapacity];
+  const std::size_t headerLength = beatpad::formatMidiHeader(
+      header, sizeof(header), kPiezoPin, kMidiChannel, kMidiNote,
+      kSampleRateHz, kRowRateHz);
   writeSerial(header, headerLength);
 
   // The sampler never blocks, so core 0's idle task would starve and trip the
@@ -106,31 +115,55 @@ void setup() {
 }
 
 void loop() {
-  static char batch[kWriteBatchCapacity];
   static beatpad::PeakRowBuilder rows(kRowPeriodUs);
-  std::size_t used = 0;
+  static beatpad::HitDetector detector;
+  static bool noteOn = false;
+  static uint64_t noteOffAtUs = 0;
   bool gotSamples = false;
+
+  char line[beatpad::kMidiLineCapacity];
+  beatpad::Sample sample;
+  beatpad::Sample row;
 
   // Bounded drain: leaves room for the counter reports and for `loop()` to
   // return, even when the producer is faster than the link.
-  beatpad::Sample sample;
-  beatpad::Sample row;
   for (std::size_t i = 0; i < kRingCapacity && gSamples.pop(sample); ++i) {
     gotSamples = true;
     if (!rows.push(sample, row)) {
       continue;
     }
-    // The previous bucket is complete. Emit its peak with the bucket's start
-    // time, so row timestamps stay on an exact 1 ms grid.
-    if (sizeof(batch) - used < beatpad::kSampleLineCapacity) {
-      writeSerial(batch, used);
-      used = 0;
+
+    beatpad::Hit hit;
+    if (!detector.push(row.micros, row.raw, hit)) {
+      continue;
     }
-    used += beatpad::formatSampleLine(batch + used, sizeof(batch) - used, row);
+
+    // Retrigger safety. The 40 ms hit gate normally leaves a gap, but a slow
+    // serial write can still delay the scheduled note-off. Close the old note
+    // first so a real MIDI port would never stack two note-ons.
+    if (noteOn) {
+      const std::size_t length = beatpad::formatMidiNoteOff(
+          line, sizeof(line), kMidiChannel, kMidiNote, hit.micros);
+      writeSerial(line, length);
+      noteOn = false;
+    }
+
+    const std::size_t length = beatpad::formatMidiNoteOn(
+        line, sizeof(line), kMidiChannel, kMidiNote, hit.velocity, hit.peak,
+        hit.micros);
+    writeSerial(line, length);
+    noteOn = true;
+    noteOffAtUs = hit.micros + kNoteOffDelayUs;
   }
-  writeSerial(batch, used);
 
   const uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
+  if (noteOn && nowUs >= noteOffAtUs) {
+    const std::size_t length = beatpad::formatMidiNoteOff(
+        line, sizeof(line), kMidiChannel, kMidiNote, noteOffAtUs);
+    writeSerial(line, length);
+    noteOn = false;
+  }
+
   const uint32_t overruns = gOverruns.load(std::memory_order_relaxed);
   static uint32_t reportedOverruns = 0;
   static uint64_t lastOverrunReportUs = 0;
@@ -138,10 +171,10 @@ void loop() {
   // loop iteration would only make it worse. The total is cumulative.
   if (overruns != reportedOverruns &&
       (lastOverrunReportUs == 0 || nowUs - lastOverrunReportUs >= 1000000)) {
-    char line[beatpad::kEventLineCapacity];
-    const std::size_t length =
-        beatpad::formatOverrunLine(line, sizeof(line), overruns, nowUs);
-    writeSerial(line, length);
+    char eventLine[beatpad::kEventLineCapacity];
+    const std::size_t length = beatpad::formatOverrunLine(
+        eventLine, sizeof(eventLine), overruns, nowUs);
+    writeSerial(eventLine, length);
     reportedOverruns = overruns;
     lastOverrunReportUs = nowUs;
   }
@@ -154,10 +187,10 @@ void loop() {
   // serial path.
   if (missed != reportedMissed &&
       (lastMissedReportUs == 0 || nowUs - lastMissedReportUs >= 1000000)) {
-    char line[beatpad::kEventLineCapacity];
-    const std::size_t length =
-        beatpad::formatMissedLine(line, sizeof(line), missed, nowUs);
-    writeSerial(line, length);
+    char eventLine[beatpad::kEventLineCapacity];
+    const std::size_t length = beatpad::formatMissedLine(
+        eventLine, sizeof(eventLine), missed, nowUs);
+    writeSerial(eventLine, length);
     reportedMissed = missed;
     lastMissedReportUs = nowUs;
   }

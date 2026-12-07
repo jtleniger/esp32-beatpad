@@ -1,0 +1,236 @@
+// velocity.h tests: hit detection through the 1 kHz row stream, the velocity
+// curve, and the mock MIDI text lines.
+#include <velocity.h>
+#include <unity.h>
+
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+char line[beatpad::kMidiHeaderCapacity];
+
+void assertLine(const char *expected, std::size_t actual) {
+  TEST_ASSERT_EQUAL_UINT32(strlen(expected), actual);
+  TEST_ASSERT_EQUAL_STRING(expected, line);
+}
+
+// Feed one row and return whether it completed a hit.
+bool pushRow(beatpad::HitDetector &detector, uint64_t micros, uint16_t raw,
+             beatpad::Hit &hit) {
+  return detector.push(micros, raw, hit);
+}
+
+}  // namespace
+
+extern "C" void setUp(void) {}
+extern "C" void tearDown(void) {}
+
+void testVelocityFloorAndHeadroom() {
+  TEST_ASSERT_EQUAL_UINT8(1, beatpad::velocityFromPeak(0));
+  TEST_ASSERT_EQUAL_UINT8(1, beatpad::velocityFromPeak(beatpad::kHitFloor));
+  TEST_ASSERT_EQUAL_UINT8(120, beatpad::velocityFromPeak(3419));
+  TEST_ASSERT_EQUAL_UINT8(127, beatpad::velocityFromPeak(4095));
+  // The hardest comfortable tap keeps 7 of 127 MIDI steps, which is 5.5
+  // percent of the velocity range.
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT8(5, beatpad::kMaxVelocity -
+                                           beatpad::kComfortVelocity);
+}
+
+void testVelocityCurveKnownPoints() {
+  TEST_ASSERT_EQUAL_UINT8(20, beatpad::velocityFromPeak(166));
+  TEST_ASSERT_EQUAL_UINT8(49, beatpad::velocityFromPeak(625));
+  TEST_ASSERT_EQUAL_UINT8(78, beatpad::velocityFromPeak(1477));
+  TEST_ASSERT_EQUAL_UINT8(106, beatpad::velocityFromPeak(2689));
+  TEST_ASSERT_EQUAL_UINT8(114, beatpad::velocityFromPeak(3055));
+}
+
+void testVelocityIsMonotonic() {
+  uint8_t previous = beatpad::velocityFromPeak(0);
+  for (uint32_t peak = 1; peak <= 4095; ++peak) {
+    const uint8_t velocity = beatpad::velocityFromPeak(
+        static_cast<uint16_t>(peak));
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT8(previous, velocity);
+    previous = velocity;
+  }
+}
+
+void testHitDetectorFindsSingleTap() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  const uint16_t rows[] = {0, 0, 0, 500, 1200, 800, 300, 100, 0, 0};
+  bool emitted = false;
+  for (uint32_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    emitted = pushRow(detector, i * 1000u, rows[i], hit);
+    if (emitted) {
+      break;
+    }
+  }
+  // The trigger row is t=3000. The window is rows 3000..8000, so the hit is
+  // complete when the t=8000 row arrives.
+  TEST_ASSERT_TRUE(emitted);
+  TEST_ASSERT_EQUAL_UINT64(3000, hit.micros);
+  TEST_ASSERT_EQUAL_UINT16(1200, hit.peak);
+  TEST_ASSERT_EQUAL_UINT8(beatpad::velocityFromPeak(1200), hit.velocity);
+}
+
+void testHitDetectorIgnoresNoiseAndSlowRamps() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  const uint16_t rows[] = {0, 20, 40, 10, 38, 0, 60, 80, 100, 120, 140};
+  for (uint32_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    TEST_ASSERT_FALSE(pushRow(detector, i * 1000u, rows[i], hit));
+  }
+  // The last four rows cross the floor but rise by only 20 counts per row.
+}
+
+void testHitDetectorDetectsFastTaps() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  bool first = false;
+  bool second = false;
+
+  // First tap peaks at 3000 and completes at t=5000.
+  for (uint32_t i = 0; i <= 5; ++i) {
+    first = pushRow(detector, i * 1000u, i == 0 ? 3000 : 0, hit);
+  }
+  TEST_ASSERT_TRUE(first);
+  TEST_ASSERT_EQUAL_UINT64(0, hit.micros);
+
+  // Stay idle until the 40 ms gate is over, then tap again at 50 ms. This is
+  // the 32nd-note-at-150-BPM spacing.
+  for (uint32_t t = 6000; t < 50000; t += 1000) {
+    TEST_ASSERT_FALSE(pushRow(detector, t, 0, hit));
+  }
+  for (uint32_t t = 50000; t <= 55000; t += 1000) {
+    second = pushRow(detector, t, t == 50000 ? 1200 : 0, hit);
+  }
+  TEST_ASSERT_TRUE(second);
+  TEST_ASSERT_EQUAL_UINT64(50000, hit.micros);
+  TEST_ASSERT_EQUAL_UINT16(1200, hit.peak);
+}
+
+void testHitDetectorRejectsRingdownShoulder() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  bool emitted = false;
+
+  // A hard tap at t=0, then a tail that never returns to idle before a large
+  // secondary movement at t=50 ms. A plain threshold detector would report
+  // that movement as a second hit.
+  emitted = pushRow(detector, 0, 3000, hit);
+  for (uint32_t t = 1000; t <= 5000; t += 1000) {
+    emitted = pushRow(detector, t, 0, hit);
+  }
+  TEST_ASSERT_TRUE(emitted);
+  TEST_ASSERT_EQUAL_UINT64(0, hit.micros);
+
+  for (uint32_t t = 6000; t < 50000; t += 1000) {
+    // The tail stays above kIdleCeiling, so the detector cannot rearm.
+    TEST_ASSERT_FALSE(pushRow(detector, t, 55, hit));
+  }
+  TEST_ASSERT_FALSE(pushRow(detector, 50000, 800, hit));
+  TEST_ASSERT_FALSE(pushRow(detector, 51000, 600, hit));
+}
+
+void testHitDetectorRespectsMinimumSpacing() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  bool emitted = false;
+
+  for (uint32_t t = 0; t <= 5000; t += 1000) {
+    emitted = pushRow(detector, t, t == 0 ? 3000 : 0, hit);
+  }
+  TEST_ASSERT_TRUE(emitted);
+
+  // A fresh attack 20 ms after the first hit is too close, even though the
+  // signal returned to idle.
+  TEST_ASSERT_FALSE(pushRow(detector, 20000, 1200, hit));
+  for (uint32_t t = 21000; t <= 30000; t += 1000) {
+    TEST_ASSERT_FALSE(pushRow(detector, t, 0, hit));
+  }
+}
+
+void testHitDetectorRearmsAfterIdleAndSpacing() {
+  beatpad::HitDetector detector;
+  beatpad::Hit hit{};
+  bool emitted = false;
+
+  for (uint32_t t = 0; t <= 5000; t += 1000) {
+    emitted = pushRow(detector, t, t == 0 ? 3000 : 0, hit);
+  }
+  TEST_ASSERT_TRUE(emitted);
+
+  for (uint32_t t = 6000; t < 45000; t += 1000) {
+    TEST_ASSERT_FALSE(pushRow(detector, t, 0, hit));
+  }
+  emitted = pushRow(detector, 45000, 900, hit);
+  for (uint32_t t = 46000; t <= 50000; t += 1000) {
+    emitted = pushRow(detector, t, 0, hit) || emitted;
+  }
+  TEST_ASSERT_TRUE(emitted);
+  TEST_ASSERT_EQUAL_UINT64(45000, hit.micros);
+  TEST_ASSERT_EQUAL_UINT16(900, hit.peak);
+}
+
+void testFormatMidiNoteOn() {
+  const std::size_t length = beatpad::formatMidiNoteOn(
+      line, sizeof(line), 10, 38, 96, 1234, 1234567);
+  assertLine(
+      "midi,note_on,ch=10,note=38,velocity=96,peak=1234,time_us=1234567\n",
+      length);
+}
+
+void testFormatMidiNoteOff() {
+  const std::size_t length =
+      beatpad::formatMidiNoteOff(line, sizeof(line), 10, 38, 1264567);
+  assertLine("midi,note_off,ch=10,note=38,velocity=0,time_us=1264567\n",
+             length);
+}
+
+void testFormatMidiLineExtremes() {
+  const std::size_t length = beatpad::formatMidiNoteOn(
+      line, sizeof(line), 16, 127, 127, 4095, UINT64_MAX);
+  TEST_ASSERT_EQUAL_UINT32(strlen(line), length);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiLineCapacity, length + 1);
+}
+
+void testFormatMidiRejectsTinyBuffer() {
+  char tiny[16];
+  memset(tiny, 'x', sizeof(tiny));
+  TEST_ASSERT_EQUAL_UINT32(0, beatpad::formatMidiNoteOn(
+                                  tiny, sizeof(tiny), 10, 38, 96, 1234, 1234567));
+  TEST_ASSERT_EQUAL_STRING("", tiny);
+  TEST_ASSERT_EQUAL_UINT32(
+      0, beatpad::formatMidiNoteOff(tiny, sizeof(tiny), 10, 38, 1));
+  TEST_ASSERT_EQUAL_STRING("", tiny);
+}
+
+void testFormatMidiHeader() {
+  const std::size_t length = beatpad::formatMidiHeader(
+      line, sizeof(line), 34, 10, 38, 4000, 1000);
+  assertLine(
+      "# beatpad midi mock v1\n"
+      "# pin=34,channel=10,note=38,rate_hz=4000,row_hz=1000\n",
+      length);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
+}
+
+int main(void) {
+  UNITY_BEGIN();
+  RUN_TEST(testVelocityFloorAndHeadroom);
+  RUN_TEST(testVelocityCurveKnownPoints);
+  RUN_TEST(testVelocityIsMonotonic);
+  RUN_TEST(testHitDetectorFindsSingleTap);
+  RUN_TEST(testHitDetectorIgnoresNoiseAndSlowRamps);
+  RUN_TEST(testHitDetectorDetectsFastTaps);
+  RUN_TEST(testHitDetectorRejectsRingdownShoulder);
+  RUN_TEST(testHitDetectorRespectsMinimumSpacing);
+  RUN_TEST(testHitDetectorRearmsAfterIdleAndSpacing);
+  RUN_TEST(testFormatMidiNoteOn);
+  RUN_TEST(testFormatMidiNoteOff);
+  RUN_TEST(testFormatMidiLineExtremes);
+  RUN_TEST(testFormatMidiRejectsTinyBuffer);
+  RUN_TEST(testFormatMidiHeader);
+  return UNITY_END();
+}

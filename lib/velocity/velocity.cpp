@@ -163,21 +163,29 @@ std::size_t formatMidiNoteOff(char *out, std::size_t capacity, uint8_t channel,
   return buffer.finish();
 }
 
-std::size_t formatMidiHeader(char *out, std::size_t capacity, uint8_t pin,
-                             uint8_t channel, uint8_t note,
-                             uint32_t sampleRateHz, uint32_t rowRateHz) {
+std::size_t formatMidiHeader(char *out, std::size_t capacity,
+                             const PadConfig *pads, std::size_t padCount,
+                             uint32_t padRateHz, uint32_t rowRateHz) {
   LineBuffer buffer(out, capacity);
-  buffer.text("# beatpad midi mock v1\n# pin=");
-  buffer.number(pin);
-  buffer.text(",channel=");
-  buffer.number(channel);
-  buffer.text(",note=");
-  buffer.number(note);
+  buffer.text("# beatpad midi mock v2\n# pads=");
+  buffer.number(padCount);
   buffer.text(",rate_hz=");
-  buffer.number(sampleRateHz);
+  buffer.number(padRateHz);
   buffer.text(",row_hz=");
   buffer.number(rowRateHz);
-  buffer.text("\n");
+  for (std::size_t i = 0; i < padCount; ++i) {
+    buffer.text("\n# pad=");
+    buffer.number(i);
+    buffer.text(",pin=");
+    buffer.number(pads[i].pin);
+    buffer.text(",adc_ch=");
+    buffer.number(pads[i].adcChannel);
+    buffer.text(",channel=");
+    buffer.number(pads[i].midiChannel);
+    buffer.text(",note=");
+    buffer.number(pads[i].midiNote);
+  }
+  buffer.put('\n');
   return buffer.finish();
 }
 

@@ -37,7 +37,8 @@ noise to the master.
 - `lib/capture/` — Arduino-free capture types: the SPSC sample ring and the CSV
   line formatters. Host-testable; keep Arduino headers out of it.
 - `src/main.cpp` — board glue: ADC setup, the core-0 sampling task, the ring
-  consumer that writes serial batches, and `disableCore0WDT()`.
+  consumer that reduces each 1 ms bucket to its peak and writes serial batches,
+  and `disableCore0WDT()`.
 - `include/pins.h` — the piezo pin/ADC channel.
 - `test/native/test_capture/` — Unity suite for `lib/capture`; it owns `main()`
   because the native test link has no generated runner.
@@ -48,14 +49,16 @@ noise to the master.
 ## Constraints and conventions
 
 - **The serial format is a contract** with `tools/record.py` and future
-  analysis: data rows are `time_us,raw`; metadata and overruns are `#` comment
-  lines. Do not mix columns without changing the recorder and docs.
+  analysis: data rows are `time_us,raw,crc8`, one row per 1 ms peak; metadata,
+  overruns, and missed sample periods are `#` comment lines. Do not mix columns
+  without changing the recorder, the tests, and the docs.
 - **Sampling and serial I/O must stay decoupled.** `Serial.write` blocks when
   the UART TX buffer is full; sampling in the same loop would leave holes in the
   waveform. The ADC task only pushes to the ring and never blocks. A full ring
   is an overrun (newest sample dropped), reported as a comment.
-- **Sampling budget:** 4000 Hz at 921600 baud. Raising `kSampleRateHz` without
-  raising `monitor_speed` (and the recorder's baud) overruns the link.
+- **Sampling budget:** 4000 Hz ADC reduced to 1000 peak rows/s at 460800 baud
+  (~40% of the link). Raising `kRowRateHz` without raising `monitor_speed` (and
+  the recorder's baud) overruns the link.
 - `lib/capture` targets C++17 without heap use; formatters write into
   caller-supplied buffers and return 0 on truncation.
 - The sampler busy-spins, hence `disableCore0WDT()`. This is deliberate for a

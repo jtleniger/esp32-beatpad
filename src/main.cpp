@@ -1,9 +1,11 @@
-// Raw piezo ADC recorder.
+// Peak piezo ADC recorder.
 //
-// One task samples GPIO34 (ADC1 channel 6) at a steady rate and pushes every
-// conversion into a lock-free ring; the Arduino loop drains the ring to USB
-// serial as CSV. The split exists because Serial.write() blocks once the UART
-// TX buffer is full, and a blocking write inside the sample loop would leave
+// One task samples GPIO34 (ADC1 channel 6) at 4 kHz and pushes every
+// conversion into a lock-free ring; the Arduino loop keeps the maximum of each
+// 1 ms bucket and sends one CSV row per bucket. Sampling fast catches the
+// transient peak; sending slower keeps the serial link far below its limit.
+// The split exists because Serial.write() blocks once the UART TX buffer is
+// full, and a blocking write inside the sample loop would leave
 // multi-millisecond holes in the waveform. No hit detection or velocity logic
 // lives here: this firmware only records what the sensor saw.
 #include <Arduino.h>
@@ -20,24 +22,31 @@
 
 namespace {
 
-// 4 kHz leaves headroom at 921600 baud: a typical `<time_us>,<raw>` row costs
-// ~160 kbit/s per kHz once UART start/stop bits are counted. Raise the rate and
-// the baud together, or expect the overrun counter to climb.
+// 4 kHz conversions reduce to 1 ms peaks: about 17 bytes per row at 1000 rows
+// per second is ~17 kB/s, or ~170 kbit/s of the 460.8 kbit/s link. Raising the
+// row rate or the baud means rechecking this budget; see README.md.
 constexpr uint32_t kSampleRateHz = 4000;
+constexpr uint32_t kRowRateHz = 1000;
+constexpr uint32_t kSerialBaud = 460800;
 constexpr int64_t kSamplePeriodUs = 1000000 / kSampleRateHz;
+constexpr uint64_t kRowPeriodUs = 1000000 / kRowRateHz;
 static_assert(kSamplePeriodUs > 0, "sample rate must be below 1 MHz");
+static_assert(kRowPeriodUs > 0, "row rate must be below 1 MHz");
+static_assert(kSampleRateHz % kRowRateHz == 0,
+              "row rate must divide the sample rate");
 
 // ~256 ms of slack at 4 kHz. Covers a scheduler hiccup without hiding a writer
 // that is permanently too slow (those become visible as overruns).
 constexpr std::size_t kRingCapacity = 1024;
 static_assert(kRingCapacity > 1, "ring needs at least two slots");
 
-// Keep one serial write short so the loop can service the overrun counter and
-// so a partial line never straddles two writes.
+// Keep one serial write short so the loop can service the counters and so a
+// partial line never straddles two writes.
 constexpr std::size_t kWriteBatchCapacity = 512;
 
 beatpad::SampleRing<kRingCapacity> gSamples;
 std::atomic<uint32_t> gOverruns{0};
+std::atomic<uint32_t> gMissedPeriods{0};
 
 void sampleTask(void *) {
   // Pace on the 64-bit boot clock; uint32 micros() wraps after ~71 minutes.
@@ -58,9 +67,13 @@ void sampleTask(void *) {
 
     next += kSamplePeriodUs;
     const int64_t after = esp_timer_get_time();
-    if (after - next >= kSamplePeriodUs) {
+    const int64_t behind = after - next;
+    if (behind >= kSamplePeriodUs) {
       // analogRead() or the scheduler already cost more than a whole period;
-      // rebase instead of sprinting to catch up (which would burst samples).
+      // report the skipped periods and rebase instead of sprinting to catch up
+      // (which would burst samples).
+      gMissedPeriods.fetch_add(static_cast<uint32_t>(behind / kSamplePeriodUs),
+                               std::memory_order_relaxed);
       next = after;
     }
   }
@@ -75,14 +88,15 @@ void writeSerial(const char *data, std::size_t length) {
 }  // namespace
 
 void setup() {
-  Serial.begin(921600);
+  Serial.begin(kSerialBaud);
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);  // ~0..3.1 V full scale
   pinMode(kPiezoPin, INPUT);
 
   char header[beatpad::kHeaderCapacity];
   const std::size_t headerLength = beatpad::formatCaptureHeader(
-      header, sizeof(header), kPiezoPin, kPiezoAdcChannel, kSampleRateHz);
+      header, sizeof(header), kPiezoPin, kPiezoAdcChannel, kSampleRateHz,
+      kRowRateHz);
   writeSerial(header, headerLength);
 
   // The sampler never blocks, so core 0's idle task would starve and trip the
@@ -93,27 +107,33 @@ void setup() {
 
 void loop() {
   static char batch[kWriteBatchCapacity];
+  static beatpad::PeakRowBuilder rows(kRowPeriodUs);
   std::size_t used = 0;
   bool gotSamples = false;
 
-  // Bounded drain: leaves room for the overrun report and for `loop()` to
+  // Bounded drain: leaves room for the counter reports and for `loop()` to
   // return, even when the producer is faster than the link.
   beatpad::Sample sample;
+  beatpad::Sample row;
   for (std::size_t i = 0; i < kRingCapacity && gSamples.pop(sample); ++i) {
     gotSamples = true;
-    used += beatpad::formatSampleLine(batch + used, sizeof(batch) - used,
-                                      sample);
-    if (used > sizeof(batch) - beatpad::kSampleLineCapacity) {
+    if (!rows.push(sample, row)) {
+      continue;
+    }
+    // The previous bucket is complete. Emit its peak with the bucket's start
+    // time, so row timestamps stay on an exact 1 ms grid.
+    if (sizeof(batch) - used < beatpad::kSampleLineCapacity) {
       writeSerial(batch, used);
       used = 0;
     }
+    used += beatpad::formatSampleLine(batch + used, sizeof(batch) - used, row);
   }
   writeSerial(batch, used);
 
+  const uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
   const uint32_t overruns = gOverruns.load(std::memory_order_relaxed);
   static uint32_t reportedOverruns = 0;
   static uint64_t lastOverrunReportUs = 0;
-  const uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
   // One comment per second at most: once the link is behind, adding a line per
   // loop iteration would only make it worse. The total is cumulative.
   if (overruns != reportedOverruns &&
@@ -124,6 +144,22 @@ void loop() {
     writeSerial(line, length);
     reportedOverruns = overruns;
     lastOverrunReportUs = nowUs;
+  }
+
+  const uint32_t missed = gMissedPeriods.load(std::memory_order_relaxed);
+  static uint32_t reportedMissed = 0;
+  static uint64_t lastMissedReportUs = 0;
+  // A rising missed count means the sampler itself lost time, not the link.
+  // That distinction tells a rerecording whether to fix the firmware or the
+  // serial path.
+  if (missed != reportedMissed &&
+      (lastMissedReportUs == 0 || nowUs - lastMissedReportUs >= 1000000)) {
+    char line[beatpad::kEventLineCapacity];
+    const std::size_t length =
+        beatpad::formatMissedLine(line, sizeof(line), missed, nowUs);
+    writeSerial(line, length);
+    reportedMissed = missed;
+    lastMissedReportUs = nowUs;
   }
 
   // Only yield when there was nothing to do; with data pending, Serial.write

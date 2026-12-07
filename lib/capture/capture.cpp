@@ -28,6 +28,15 @@ class Buffer {
     }
   }
 
+  // Two uppercase hex digits, used for the trailing CRC-8.
+  void hex8(uint8_t value) {
+    static const char kDigits[] = "0123456789ABCDEF";
+    put(kDigits[value >> 4]);
+    put(kDigits[value & 0x0F]);
+  }
+
+  std::size_t size() const { return size_; }
+
   void uint64(uint64_t value) {
     char digits[20];
     std::size_t count = 0;
@@ -64,12 +73,28 @@ class Buffer {
 
 }  // namespace
 
+uint8_t crc8(const char *data, std::size_t length) {
+  uint8_t crc = 0;
+  for (std::size_t i = 0; i < length; ++i) {
+    crc ^= static_cast<uint8_t>(data[i]);
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 0x80) ? static_cast<uint8_t>((crc << 1) ^ 0x07)
+                         : static_cast<uint8_t>(crc << 1);
+    }
+  }
+  return crc;
+}
+
 std::size_t formatSampleLine(char *out, std::size_t capacity,
                              const Sample &sample) {
   Buffer buffer(out, capacity);
   buffer.uint64(sample.micros);
   buffer.put(',');
   buffer.uint64(sample.raw);
+  // Checksum covers only the payload, not the separator or the text itself.
+  const uint8_t checksum = crc8(out, buffer.size());
+  buffer.put(',');
+  buffer.hex8(checksum);
   buffer.put('\n');
   return buffer.finish();
 }
@@ -85,18 +110,32 @@ std::size_t formatOverrunLine(char *out, std::size_t capacity,
   return buffer.finish();
 }
 
-std::size_t formatCaptureHeader(char *out, std::size_t capacity, uint8_t pin,
-                                uint8_t adcChannel, uint32_t sampleRateHz) {
+std::size_t formatMissedLine(char *out, std::size_t capacity,
+                             uint32_t totalMissedPeriods, uint64_t micros) {
   Buffer buffer(out, capacity);
-  buffer.text("# beatpad raw ADC capture v1\n");
+  buffer.text("# missed,total=");
+  buffer.uint64(totalMissedPeriods);
+  buffer.text(",time_us=");
+  buffer.uint64(micros);
+  buffer.put('\n');
+  return buffer.finish();
+}
+
+std::size_t formatCaptureHeader(char *out, std::size_t capacity, uint8_t pin,
+                                uint8_t adcChannel, uint32_t sampleRateHz,
+                                uint32_t rowRateHz) {
+  Buffer buffer(out, capacity);
+  buffer.text("# beatpad peak-hold ADC capture v2\n");
   buffer.text("# pin=");
   buffer.uint64(pin);
   buffer.text(",adc_channel=");
   buffer.uint64(adcChannel);
   buffer.text(",rate_hz=");
   buffer.uint64(sampleRateHz);
+  buffer.text(",row_hz=");
+  buffer.uint64(rowRateHz);
   buffer.text(",resolution=12\n");
-  buffer.text("# columns=time_us,raw\n");
+  buffer.text("# columns=time_us,raw,crc8\n");
   return buffer.finish();
 }
 

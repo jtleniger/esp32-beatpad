@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Record raw piezo ADC samples from the beatpad over USB serial.
+"""Record piezo peak rows from the beatpad over USB serial.
 
-The firmware emits one CSV row per ADC conversion (`time_us,raw`) plus `#`
-metadata comments. This tool opens the port at the firmware's baud rate,
-optionally resets the board so the capture starts from boot, and appends the
-sample rows to a file. It deliberately uses only the Python standard library
-(no pyserial), because Debian has everything it needs out of the box.
+The firmware samples at 4 kHz and emits one CSV row per 1 ms bucket
+(`time_us,raw,crc8`) plus `#` metadata comments. This tool opens the port at
+the firmware's baud rate, optionally resets the board so the capture starts
+from boot, verifies each row's CRC-8, and appends the valid rows to a file. It
+deliberately uses only the Python standard library (no pyserial), because
+Debian has everything it needs out of the box.
 
 Examples:
     python3 tools/record.py --port /dev/ttyUSB0
@@ -27,7 +28,7 @@ import termios
 import time
 import tty
 
-# termios names the standard rates; 921600 is the firmware default.
+# termios names the standard rates; 460800 is the firmware default.
 BAUD_RATES = {
     rate: getattr(termios, f"B{rate}")
     for rate in (115200, 230400, 460800, 921600, 1000000, 2000000)
@@ -90,12 +91,38 @@ def reset_board(fd: int) -> None:
     set_modem_lines(fd, dtr=False, rts=False)
 
 
-def is_sample_line(line: bytes) -> bool:
-    """True for a '#...' comment or a strict `<digits>,<digits>` row."""
+HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
+
+
+def crc8(data: bytes) -> int:
+    """CRC-8/ATM (polynomial 0x07, initial value 0x00) used by the firmware."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def classify_line(line: bytes) -> str:
+    """Classify one serial line as comment, sample, bad_crc, or noise.
+
+    `bad_crc` is a structurally valid row whose checksum does not match: the
+    bytes arrived corrupted. `noise` is anything that is not a row at all, such
+    as boot text or a line mangled past recognition.
+    """
     if line.startswith(b"#"):
-        return True
+        return "comment"
     parts = line.split(b",")
-    return len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit()
+    if len(parts) != 3:
+        return "noise"
+    timestamp, raw, check = parts
+    if not timestamp.isdigit() or not raw.isdigit():
+        return "noise"
+    if len(check) != 2 or any(byte not in HEX_DIGITS for byte in check):
+        return "noise"
+    expected = crc8(timestamp + b"," + raw)
+    return "sample" if int(check, 16) == expected else "bad_crc"
 
 
 def default_output_path() -> str:
@@ -109,8 +136,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--port", help="serial device (auto-detected if omitted)")
     parser.add_argument(
-        "--baud", type=int, default=921600, choices=sorted(BAUD_RATES),
-        help="serial baud rate (default: 921600, matching the firmware)",
+        "--baud", type=int, default=460800, choices=sorted(BAUD_RATES),
+        help="serial baud rate (default: 460800, matching the firmware)",
     )
     parser.add_argument(
         "--output", "-o", help="output CSV path (default: readings/piezo-<utc>.csv)"
@@ -149,11 +176,12 @@ def main(argv: list[str]) -> int:
         "# beatpad piezo recording\n"
         f"# host_utc={datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}\n"
         f"# port={port},baud={args.baud}\n"
-        "# columns=time_us,raw\n"
+        "# columns=time_us,raw,crc8\n"
     ).encode()
 
     samples = 0
     comments = 0
+    bad_crc = 0
     dropped = 0
     pending = bytearray()
     read_failed = False
@@ -210,12 +238,15 @@ def main(argv: list[str]) -> int:
                             raw_line = raw_line.rstrip(b"\r")
                             if not raw_line:
                                 continue
-                            if is_sample_line(raw_line):
+                            kind = classify_line(raw_line)
+                            if kind == "sample":
                                 sink.write(raw_line + b"\n")
-                                if raw_line.startswith(b"#"):
-                                    comments += 1
-                                else:
-                                    samples += 1
+                                samples += 1
+                            elif kind == "comment":
+                                sink.write(raw_line + b"\n")
+                                comments += 1
+                            elif kind == "bad_crc":
+                                bad_crc += 1
                             else:
                                 dropped += 1
                         if len(pending) > MAX_PENDING_BYTES:
@@ -233,10 +264,15 @@ def main(argv: list[str]) -> int:
             if pending and not args.keep_all:
                 raw_line = bytes(pending).rstrip(b"\r")
                 pending.clear()
-                if is_sample_line(raw_line):
+                kind = classify_line(raw_line)
+                if kind == "sample":
                     sink.write(raw_line + b"\n")
-                    if not raw_line.startswith(b"#"):
-                        samples += 1
+                    samples += 1
+                elif kind == "comment":
+                    sink.write(raw_line + b"\n")
+                    comments += 1
+                elif kind == "bad_crc":
+                    bad_crc += 1
                 else:
                     dropped += 1
     finally:
@@ -245,15 +281,16 @@ def main(argv: list[str]) -> int:
     elapsed = time.monotonic() - started
     rate = samples / elapsed if elapsed > 0 else 0.0
     print(
-        f"stopped: {samples} samples in {elapsed:.1f} s ({rate:.0f}/s), "
-        f"{comments} comment lines, {dropped} non-sample lines dropped",
+        f"stopped: {samples} peak rows in {elapsed:.1f} s ({rate:.0f}/s), "
+        f"{comments} comment lines, {bad_crc} bad-CRC rows, "
+        f"{dropped} non-sample lines dropped",
         file=sys.stderr,
     )
     if read_failed:
         return 1
     if samples == 0 and not args.keep_all:
         print(
-            "warning: no sample rows seen; check the sensor input, --baud and --no-reset",
+            "warning: no valid peak rows seen; check the sensor input, --baud and --no-reset",
             file=sys.stderr,
         )
         return 1

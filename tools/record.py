@@ -253,7 +253,7 @@ def main(argv: list[str]) -> int:
         return 1
     if samples == 0 and not args.keep_all:
         print(
-            "warning: no sample rows seen; check wiring, --baud and --no-reset",
+            "warning: no sample rows seen; check the sensor input, --baud and --no-reset",
             file=sys.stderr,
         )
         return 1

@@ -43,7 +43,7 @@ noise to the master.
   because the native test link has no generated runner.
 - `tools/record.py` — stdlib-only serial recorder for Debian; writes
   `readings/*.csv`.
-- `README.md` — wiring, recording procedure, and the data format contract.
+- `README.md` — recording procedure and the data format contract.
 
 ## Constraints and conventions
 
@@ -68,4 +68,5 @@ noise to the master.
 
 Host tests and an `esp32dev` compile are the available checks. Ring behavior,
 format truncation, and exact line bytes are covered natively; ADC timing,
-actual baud throughput, overrun rate, and wiring are board-only.
+actual baud throughput, overrun rate, and analog sensor behavior are
+board-only.

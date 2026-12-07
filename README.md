@@ -8,26 +8,8 @@ guessing from the board.
 ## Hardware
 
 - ESP32 DevKit (`esp32dev`), Arduino framework.
-- Piezo disc input: **GPIO34**, also labelled **D34** or **ADC1_CH6**. This pin
-  is input-only and has no internal pull resistor, so the load/bias network has
-  to be external.
-
-Suggested protection for a piezo, which can produce spikes well outside the
-ADC's 0–3.3 V range:
-
-```
-piezo + ──[10 kΩ]──┬── GPIO34 (ADC1_CH6)
-                   ├──[1 MΩ]── GND
-                   ├── Schottky: GND -> GPIO34 (clamps negative swings)
-                   └── Schottky: GPIO34 -> 3V3 (clamps positive swings)
-piezo − ──────────── GND
-```
-
-(The clamp diodes conduct only during transients; the 10 kΩ resistor limits the
-current into them.)
-
-The ADC reads a single-ended 0–3.3 V signal at 12-bit resolution, so the
-positive lobe of the piezo response is what gets recorded.
+- Piezo input: **GPIO34**, also labelled **D34** or **ADC1_CH6**.
+- ADC: 12-bit, raw values 0–4095.
 
 ## Build and test
 

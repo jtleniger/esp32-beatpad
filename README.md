@@ -2,12 +2,14 @@
 
 This repository contains firmware for an ESP32 board that reads a piezo drum
 pad. The piezo disc makes a voltage when you tap it. The firmware converts this
-voltage to a digital value 4000 times per second. It sends the maximum of every
-1 ms group to a computer over USB serial as CSV (comma-separated values). The
-peak of each group is the same peak the 4 kHz stream would have shown, so the
-hit strength stays exact while the link carries four times less data.
-Recordings from the sensor help design and tune the map from tap strength to
-MIDI velocity. MIDI velocity is the hit strength value.
+voltage to a digital value 4000 times per second. It keeps the maximum of every
+1 ms group. A hit detector uses the sharp attack to find a tap, measures the
+peak in the next 6 ms, and turns the peak into MIDI velocity. This build prints
+mock MIDI events over USB serial. It does not link a MIDI library yet.
+
+Recordings from the sensor were used to design the hit detector and the
+velocity map. The analysis and the tuning values are in
+[`docs/velocity.md`](docs/velocity.md).
 
 ## Hardware
 
@@ -43,84 +45,56 @@ Write the firmware to the board with this command:
 pio run -e esp32dev -t upload --upload-port /dev/ttyUSB0
 ```
 
-The first build for `esp32dev` downloads the Espressif toolchain and the Arduino
-framework. The host tests do not need the board. Upload and serial input need
-the board.
+The first build for `esp32dev` downloads the Espressif toolchain and the
+Arduino framework. The host tests do not need the board. Upload and serial
+input need the board.
 
-## Record sensor data
+## Run and observe
 
-Build and upload the firmware before you record data. On Debian, give your user
-access to the serial port. Add the user to the `dialout` group one time, then
-log out and log in again:
+Start the serial monitor at the firmware baud rate:
 
 ```bash
-sudo usermod -aG dialout "$USER"
+pio device monitor -e esp32dev
 ```
 
-The recorder uses only the Python standard library. If you connect one serial
-device, this command finds it, resets the board, and records until you press
-Ctrl-C:
+Tap the pad. The firmware prints one note-on line for each hit and a note-off
+line 30 ms later:
 
-```bash
-python3 tools/record.py
+```text
+# beatpad midi mock v1
+# pin=34,channel=10,note=38,rate_hz=4000,row_hz=1000
+midi,note_on,ch=10,note=38,velocity=96,peak=1234,time_us=1234000
+midi,note_off,ch=10,note=38,velocity=0,time_us=1264000
 ```
 
-This command selects the port, the record length, and the output file:
+The channel is 10, the General MIDI drum channel. The note is 38, the acoustic
+snare. The text uses one-based channel numbers, which is the usual convention
+outside the wire format.
 
-```bash
-python3 tools/record.py --port /dev/ttyUSB0 --duration 30 -o readings/slow-taps.csv
-```
+## Mock MIDI format
 
-If the board already runs, or if the reset does not work, stop the reset:
+Each data line is CSV-like text. Lines that start with `#` are comments.
 
-```bash
-python3 tools/record.py --port /dev/ttyUSB0 --no-reset
-```
-
-`pio device monitor -e esp32dev` also shows the data. Use the recorder for
-captures. The recorder uses 460800 baud (symbols per second on the serial
-line), resets the board for a known start, checks each row's CRC-8, and removes
-boot noise from the CSV.
-
-The recorder writes files to `readings/` by default. Git ignores this directory.
-Tap the pad at different strengths and speeds. Use clear file names.
-
-## Data format
-
-The firmware sends one row for each 1 ms group of ADC conversions. Lines that
-start with `#` are comments:
-
-```
-# beatpad peak-hold ADC capture v2
-# pin=34,adc_channel=6,rate_hz=4000,row_hz=1000,resolution=12
-# columns=time_us,raw,crc8
-1234000,2048,14
-1235000,2061,9A
-...
-# overrun,total=12,time_us=9876543
-# missed,total=3,time_us=9876543
-```
-
-- `time_us`: Start of the 1 ms group, in microseconds (one millionth of a
-  second) since boot. The value is 64-bit, so it does not wrap after 71
-  minutes. Group starts land on an exact 1 ms grid.
-- `raw`: The largest 12-bit ADC result in that group, 0 to 4095. The firmware
-  converts four times per group, so this is the peak of the four conversions.
-- `crc8`: Two hexadecimal digits. This is a CRC-8 checksum (polynomial `0x07`,
-  initial value `0x00`) of the text `time_us,raw`. The recorder drops a row
-  when the checksum does not match. That turns a corrupted byte into a counted
-  error instead of a wrong but plausible reading.
+- `midi,note_on,ch=C,note=N,velocity=V,peak=P,time_us=T`: A hit started at
+  time `T` in microseconds since boot. `V` is the MIDI velocity, 1 to 127.
+  `P` is the raw ADC peak that produced `V`.
+- `midi,note_off,ch=C,note=N,velocity=0,time_us=T`: The note ended at time
+  `T`. The current delay is 30 ms after the hit.
 - `# overrun,total=N,time_us=T`: The serial writer fell behind. The count `N`
-  shows how many samples the firmware dropped up to time `T` because the ring
-  buffer was full. A ring buffer is a fixed-size queue. A few overruns are safe.
+  shows how many samples the firmware dropped up to time `T`.
 - `# missed,total=N,time_us=T`: The ADC task itself lost time and skipped `N`
   sample periods. A rising `missed` count points at the firmware or the
-  scheduler. If `missed` stays at zero while rows are absent, the loss is on
-  the serial or host side.
+  scheduler.
 
-Use `awk -F, '!/^#/'` or a CSV reader that treats `#` as a comment to skip the
-comments. The host file starts with `# host_utc=...`, the port, and the baud.
-Use these values to match a recording to a clock time.
+The hit detector needs a sharp rise of at least 100 counts in one 1 ms row. It
+then measures the largest value in the next 6 ms. The hit time is the time of
+the row that crossed the threshold, not the time of the later peak. The fixed
+window adds 6 ms of latency.
+
+The peak-to-velocity map is a square root curve. The hardest comfortable tap in
+the recordings peaked at raw 3419 and maps to velocity 120. The remaining 7
+steps give 5.5 percent headroom below 127. Raw 4095 maps to 127. The curve and
+the detector thresholds are in `lib/velocity/velocity.h`.
 
 ## Capture details
 
@@ -129,24 +103,39 @@ runs on core 0, one of the two processors in the ESP32. It paces each sample
 with the 64-bit timer. Each sample has its own timestamp.
 
 The ADC rate is set by the piezo transient, not by the tap tempo. A tap can
-happen at most about 100 times per second, but its rising edge lasts less than
-a millisecond. Sampling at 1 kHz would miss the top of some hits and report a
+happen at most about 20 times per second, but its rising edge lasts less than a
+millisecond. Sampling at 1 kHz would miss the top of some hits and report a
 velocity that is too low. Sampling at 4 kHz and keeping the maximum of each
 group keeps the true peak.
 
 A lock-free ring buffer (one writer, one reader, no lock) holds 1024 samples.
 It connects the ADC task to the Arduino loop. The loop groups the samples into
-1 ms buckets and sends one peak row per bucket in short batches.
+1 ms buckets, sends each peak row to the hit detector, and writes a text line
+when a hit completes. The sampling path and the serial path stay separate
+because `Serial.write` blocks when the UART TX buffer is full. Sparse MIDI
+lines do not block for long, but the split keeps the sampler correct if a port
+or a host stalls.
 
-460800 baud carries about 46 kB/s. A typical row is 16 to 18 bytes, and there
-are 1000 rows per second, so the link is about 35 to 40 percent full. The
-sample rate, row rate, and baud are constants at the top of `src/main.cpp` and
-`platformio.ini`. Change them together and recheck this budget.
+The sampler task does not sleep between conversions. This busy wait can stop
+the idle task on core 0 and cause a watchdog reset (an automatic restart).
+`setup()` calls `disableCore0WDT()` to prevent this reset. The firmware uses
+more power than a low-power design because capture accuracy has priority.
 
-The sampler task does not sleep between conversions. This busy wait can stop the
-idle task on core 0 and cause a watchdog reset (an automatic restart). `setup()`
-calls `disableCore0WDT()` to prevent this reset. The firmware uses more power
-than a low-power design because capture accuracy has priority.
+## Raw recordings
 
-This firmware does not detect hits or apply thresholds. It does not send MIDI.
-It only records per-millisecond peaks.
+The `readings/` directory holds the raw captures used to tune the detector and
+the velocity curve. Git ignores this directory. `tools/record.py` records the
+older raw CSV format (`time_us,raw,crc8`). It does not parse the mock MIDI
+lines from the current firmware.
+
+The raw formatters remain in `lib/capture` and have host tests. They document
+the capture format and are ready for a future switch or a separate raw-capture
+build.
+
+## Verification limits
+
+Host tests and an `esp32dev` compile are the available checks. Detector state,
+the velocity curve, and exact text bytes are covered natively. ADC timing,
+actual baud throughput, overrun rate, and analog sensor behavior are board-only.
+The recordings cover one pad and one amplifier. Recheck the thresholds on other
+hardware.

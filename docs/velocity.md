@@ -5,10 +5,16 @@ velocity value. The numbers come from four recordings in `readings/`. That
 directory is not in Git. To tune the algorithm again, record new files with the
 raw-capture firmware and replay them through `beatpad::HitDetector`.
 
+The recordings came from one pad at 4 kHz. The current eight-pad firmware
+samples every input at 1 kHz, so each 1 ms row holds one conversion instead of
+the peak of four. A very fast attack can read lower than in the recordings.
+Recheck the velocity table after you tune the detector on the real pads.
+
 ## What the recordings show
 
-The raw value is the largest 12-bit ADC result in one 1 ms group. The ADC runs
-at 4 kHz, so each raw value is the peak of four conversions.
+The raw value is the largest 12-bit ADC result in one 1 ms group. The
+recordings used an ADC at 4 kHz, so each raw value is the peak of four
+conversions. The current eight-pad firmware produces one conversion per row.
 
 | File | Length | Hits | Gap between hits | Peak raw | Velocity |
 | --- | --- | --- | --- | --- | --- |

@@ -1,5 +1,6 @@
 // velocity.h tests: hit detection through the 1 kHz row stream, the velocity
 // curve, and the mock MIDI text lines.
+#include <pads.h>
 #include <velocity.h>
 #include <unity.h>
 
@@ -207,13 +208,27 @@ void testFormatMidiRejectsTinyBuffer() {
 }
 
 void testFormatMidiHeader() {
+  const beatpad::PadConfig pads[] = {
+      {34, 6, 10, 38},
+      {33, 5, 11, 39},
+  };
   const std::size_t length = beatpad::formatMidiHeader(
-      line, sizeof(line), 34, 10, 38, 4000, 1000);
+      line, sizeof(line), pads, 2, 1000, 1000);
   assertLine(
-      "# beatpad midi mock v1\n"
-      "# pin=34,channel=10,note=38,rate_hz=4000,row_hz=1000\n",
+      "# beatpad midi mock v2\n"
+      "# pads=2,rate_hz=1000,row_hz=1000\n"
+      "# pad=0,pin=34,adc_ch=6,channel=10,note=38\n"
+      "# pad=1,pin=33,adc_ch=5,channel=11,note=39\n",
       length);
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
+}
+
+void testFormatMidiHeaderAllPadsFit() {
+  const std::size_t length = beatpad::formatMidiHeader(
+      line, sizeof(line), beatpad::kPads, beatpad::kPadCount, 1000, 1000);
+  TEST_ASSERT_GREATER_THAN_UINT32(0, length);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
+  TEST_ASSERT_NOT_NULL(strstr(line, "# pad=7,"));
 }
 
 int main(void) {
@@ -232,5 +247,6 @@ int main(void) {
   RUN_TEST(testFormatMidiLineExtremes);
   RUN_TEST(testFormatMidiRejectsTinyBuffer);
   RUN_TEST(testFormatMidiHeader);
+  RUN_TEST(testFormatMidiHeaderAllPadsFit);
   return UNITY_END();
 }

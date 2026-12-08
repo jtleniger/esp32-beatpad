@@ -14,6 +14,10 @@ namespace beatpad {
 struct Sample {
   uint64_t micros;
   uint16_t raw;
+  // Piezo input index. Zero for the raw-capture path and tests that predate
+  // the multi-pad firmware; the ring carries it so a dropped sample cannot
+  // shift the round-robin assignment seen by the consumer.
+  uint8_t pad = 0;
 };
 
 // Reduces a fast sample stream to one row per time bucket, keeping the largest

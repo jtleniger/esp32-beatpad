@@ -56,6 +56,32 @@ void testVelocityIsMonotonic() {
   }
 }
 
+void testScalePeakUnityGainAndAttenuation() {
+  TEST_ASSERT_EQUAL_UINT16(1352, beatpad::scalePeak(1352, 256));
+  TEST_ASSERT_EQUAL_UINT16(2598, beatpad::scalePeak(1352, 492));
+  TEST_ASSERT_EQUAL_UINT16(2596, beatpad::scalePeak(2804, 237));
+  TEST_ASSERT_EQUAL_UINT16(0, beatpad::scalePeak(0, 492));
+}
+
+void testScalePeakSaturatesAtAdcMax() {
+  TEST_ASSERT_EQUAL_UINT16(beatpad::kAdcMax,
+                           beatpad::scalePeak(3000, 492));
+  TEST_ASSERT_EQUAL_UINT16(beatpad::kAdcMax,
+                           beatpad::scalePeak(beatpad::kAdcMax, 492));
+}
+
+void testScalePeakEqualizesPadSensitivity() {
+  // The medians from the equal-force recording, with the gains in pads.h.
+  const uint16_t raw[] = {2570, 1352, 2596, 2416, 2694, 2804, 2485, 2595};
+  for (std::size_t i = 0; i < beatpad::kPadCount; ++i) {
+    const uint16_t corrected =
+        beatpad::scalePeak(raw[i], beatpad::kPads[i].peakGainQ8);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT16(2610, corrected);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT16(2590, corrected);
+    TEST_ASSERT_EQUAL_UINT8(105, beatpad::velocityFromPeak(corrected));
+  }
+}
+
 void testHitDetectorFindsSingleTap() {
   beatpad::HitDetector detector;
   beatpad::Hit hit{};
@@ -72,7 +98,6 @@ void testHitDetectorFindsSingleTap() {
   TEST_ASSERT_TRUE(emitted);
   TEST_ASSERT_EQUAL_UINT64(3000, hit.micros);
   TEST_ASSERT_EQUAL_UINT16(1200, hit.peak);
-  TEST_ASSERT_EQUAL_UINT8(beatpad::velocityFromPeak(1200), hit.velocity);
 }
 
 void testHitDetectorIgnoresNoiseAndSlowRamps() {
@@ -174,6 +199,52 @@ void testHitDetectorRearmsAfterIdleAndSpacing() {
   TEST_ASSERT_EQUAL_UINT16(900, hit.peak);
 }
 
+void testCrosstalkFilterAcceptsIsolatedSoftHit() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(2, 1000000, 300));
+}
+
+void testCrosstalkFilterRejectsWeakEcho() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 3000));
+  // 10 percent of the source, 3 ms later.
+  TEST_ASSERT_FALSE(filter.accept(1, 1003000, 300));
+}
+
+void testCrosstalkFilterAcceptsComparableChord() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 3000));
+  TEST_ASSERT_TRUE(filter.accept(1, 1003000, 1200));  // 40 percent
+  TEST_ASSERT_TRUE(filter.accept(2, 1006000, 900));   // 30 percent
+}
+
+void testCrosstalkFilterAcceptsEqualSoftChord() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 400));
+  TEST_ASSERT_TRUE(filter.accept(1, 1003000, 400));
+}
+
+void testCrosstalkFilterAcceptsAtRatioBoundary() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 3000));
+  // 600 is 20 percent of 3000, at the boundary; only smaller peaks are echoes.
+  TEST_ASSERT_TRUE(filter.accept(1, 1003000, 600));
+}
+
+void testCrosstalkFilterIgnoresOldHits() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 3000));
+  TEST_ASSERT_TRUE(filter.accept(1, 1021000, 300));  // 21 ms later
+}
+
+void testCrosstalkFilterUsesStrongestRecentHit() {
+  beatpad::CrosstalkFilter filter;
+  TEST_ASSERT_TRUE(filter.accept(0, 1000000, 1000));
+  TEST_ASSERT_TRUE(filter.accept(1, 1001000, 3000));
+  // 500 is half of the 1000 hit but only 16.7 percent of the 3000 hit.
+  TEST_ASSERT_FALSE(filter.accept(2, 1002000, 500));
+}
+
 void testFormatMidiNoteOn() {
   const std::size_t length = beatpad::formatMidiNoteOn(
       line, sizeof(line), 10, 38, 96, 1234, 1234567);
@@ -209,16 +280,16 @@ void testFormatMidiRejectsTinyBuffer() {
 
 void testFormatMidiHeader() {
   const beatpad::PadConfig pads[] = {
-      {34, 6, 10, 38},
-      {33, 5, 11, 39},
+      {34, 6, 10, 38, 256},
+      {33, 5, 11, 39, 300},
   };
   const std::size_t length = beatpad::formatMidiHeader(
       line, sizeof(line), pads, 2, 1000, 1000);
   assertLine(
       "# beatpad midi mock v2\n"
       "# pads=2,rate_hz=1000,row_hz=1000\n"
-      "# pad=0,pin=34,adc_ch=6,channel=10,note=38\n"
-      "# pad=1,pin=33,adc_ch=5,channel=11,note=39\n",
+      "# pad=0,pin=34,adc_ch=6,channel=10,note=38,gain_q8=256\n"
+      "# pad=1,pin=33,adc_ch=5,channel=11,note=39,gain_q8=300\n",
       length);
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
 }
@@ -236,12 +307,22 @@ int main(void) {
   RUN_TEST(testVelocityFloorAndHeadroom);
   RUN_TEST(testVelocityCurveKnownPoints);
   RUN_TEST(testVelocityIsMonotonic);
+  RUN_TEST(testScalePeakUnityGainAndAttenuation);
+  RUN_TEST(testScalePeakSaturatesAtAdcMax);
+  RUN_TEST(testScalePeakEqualizesPadSensitivity);
   RUN_TEST(testHitDetectorFindsSingleTap);
   RUN_TEST(testHitDetectorIgnoresNoiseAndSlowRamps);
   RUN_TEST(testHitDetectorDetectsFastTaps);
   RUN_TEST(testHitDetectorRejectsRingdownShoulder);
   RUN_TEST(testHitDetectorRespectsMinimumSpacing);
   RUN_TEST(testHitDetectorRearmsAfterIdleAndSpacing);
+  RUN_TEST(testCrosstalkFilterAcceptsIsolatedSoftHit);
+  RUN_TEST(testCrosstalkFilterRejectsWeakEcho);
+  RUN_TEST(testCrosstalkFilterAcceptsComparableChord);
+  RUN_TEST(testCrosstalkFilterAcceptsEqualSoftChord);
+  RUN_TEST(testCrosstalkFilterAcceptsAtRatioBoundary);
+  RUN_TEST(testCrosstalkFilterIgnoresOldHits);
+  RUN_TEST(testCrosstalkFilterUsesStrongestRecentHit);
   RUN_TEST(testFormatMidiNoteOn);
   RUN_TEST(testFormatMidiNoteOff);
   RUN_TEST(testFormatMidiLineExtremes);

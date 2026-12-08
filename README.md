@@ -13,8 +13,9 @@ The input pins and the MIDI channel and note for each pad are in
 and note fields, to match the physical layout.
 
 Recordings from one sensor were used to design the hit detector and the
-velocity map. The analysis and the tuning values are in
-[`docs/velocity.md`](docs/velocity.md).
+velocity map. A later pass over the assembled eight-pad board set the per-pad
+gain correction and the crosstalk limits. The analysis and the tuning values
+are in [`docs/velocity.md`](docs/velocity.md).
 
 ## Hardware
 
@@ -72,14 +73,14 @@ The boot header has one line for each configured pad:
 ```text
 # beatpad midi mock v2
 # pads=8,rate_hz=1000,row_hz=1000
-# pad=0,pin=4,adc_ch=0,channel=1,note=38
-# pad=1,pin=15,adc_ch=3,channel=2,note=38
-# pad=2,pin=13,adc_ch=4,channel=3,note=38
-# pad=3,pin=12,adc_ch=5,channel=4,note=38
-# pad=4,pin=25,adc_ch=8,channel=5,note=38
-# pad=5,pin=34,adc_ch=6,channel=6,note=38
-# pad=6,pin=33,adc_ch=5,channel=7,note=38
-# pad=7,pin=32,adc_ch=4,channel=8,note=38
+# pad=0,pin=4,adc_ch=0,channel=1,note=38,gain_q8=259
+# pad=1,pin=15,adc_ch=3,channel=2,note=38,gain_q8=492
+# pad=2,pin=13,adc_ch=4,channel=3,note=38,gain_q8=256
+# pad=3,pin=12,adc_ch=5,channel=4,note=38,gain_q8=275
+# pad=4,pin=25,adc_ch=8,channel=5,note=38,gain_q8=247
+# pad=5,pin=34,adc_ch=6,channel=6,note=38,gain_q8=237
+# pad=6,pin=33,adc_ch=5,channel=7,note=38,gain_q8=268
+# pad=7,pin=32,adc_ch=4,channel=8,note=38,gain_q8=257
 ```
 
 Tap a pad. The firmware prints one note-on line for each hit and a note-off
@@ -95,13 +96,24 @@ Change the table if your MIDI target expects a different map. The text uses
 one-based channel numbers, which is the usual convention outside the wire
 format.
 
+`gain_q8` is the per-pad sensitivity correction. 256 is unity; pad 1 uses 492
+because its piezo or mounting is about 1.9 times less sensitive than the rest.
+The firmware multiplies each raw peak by this gain before it computes velocity.
+The values come from an equal-force pass over the assembled board. Re-measure
+them after changing a piezo, an amplifier, or the mounting.
+
+A crosstalk filter drops a hit when another pad reported a hit in the previous
+20 ms and the new peak is below 20 percent of the strongest such hit. This
+removes the small echoes that a hard tap sends to the other pads. Isolated soft
+taps and chords with comparable force still pass.
+
 ## Mock MIDI format
 
 Each data line is CSV-like text. Lines that start with `#` are comments.
 
 - `midi,note_on,ch=C,note=N,velocity=V,peak=P,time_us=T`: A hit started at
-  time `T` in microseconds since boot. `V` is the MIDI velocity, 1 to 127.
-  `P` is the raw ADC peak that produced `V`.
+  time `T` in microseconds since boot. `V` is the MIDI velocity, 1 to 127,
+  computed from the gain-corrected peak. `P` is the raw ADC peak.
 - `midi,note_off,ch=C,note=N,velocity=0,time_us=T`: The note ended at time
   `T`. The current delay is 30 ms after the hit.
 - `# overrun,total=N,time_us=T`: The serial writer fell behind. The count `N`
@@ -117,8 +129,9 @@ window adds 6 ms of latency.
 
 The peak-to-velocity map is a square root curve. The hardest comfortable tap in
 the recordings peaked at raw 3419 and maps to velocity 120. The remaining 7
-steps give 5.5 percent headroom below 127. Raw 4095 maps to 127. The curve and
-the detector thresholds are in `lib/velocity/velocity.h`.
+steps give 5.5 percent headroom below 127. The curve saturates at corrected
+peak 4095. The curve, the detector thresholds, and the crosstalk limits are in
+`lib/velocity/velocity.h`.
 
 ## Capture details
 
@@ -138,10 +151,11 @@ the velocity map if that matters for your pads.
 A lock-free ring buffer (one writer, one reader, no lock) holds 2048 samples,
 about 256 ms at the 8 kHz aggregate rate. It connects the ADC task to the
 Arduino loop. The loop sends each sample to the peak builder for its pad and
-runs that pad's hit detector. The sampling path and the serial path stay
-separate because `Serial.write` blocks when the UART TX buffer is full. Sparse
-MIDI lines do not block for long, but the split keeps the sampler correct if a
-port or a host stalls.
+runs that pad's hit detector. It then applies the pad's gain and the crosstalk
+filter. The sampling path and the serial path stay separate because
+`Serial.write` blocks when the UART TX buffer is full. Sparse MIDI lines do not
+block for long, but the split keeps the sampler correct if a port or a host
+stalls.
 
 The sampler task does not sleep between conversions. This busy wait can stop
 the idle task on core 0 and cause a watchdog reset (an automatic restart).
@@ -151,8 +165,9 @@ more power than a low-power design because capture accuracy has priority.
 ## Raw recordings
 
 The `readings/` directory holds the raw captures used to tune the detector and
-the velocity curve. Git ignores this directory. `tools/record.py` records the
-older raw CSV format (`time_us,raw,crc8`). It does not parse the mock MIDI
+the velocity curve, plus the eight-pad MIDI pass used for the gain and
+crosstalk calibration. Git ignores this directory. `tools/record.py` records
+the older raw CSV format (`time_us,raw,crc8`). It does not parse the mock MIDI
 lines from the current firmware.
 
 The raw formatters remain in `lib/capture` and have host tests. They document
@@ -162,7 +177,8 @@ build.
 ## Verification limits
 
 Host tests and an `esp32dev` compile are the available checks. Detector state,
-the velocity curve, and exact text bytes are covered natively. ADC timing,
-actual baud throughput, overrun rate, crosstalk between inputs, and analog
-sensor behavior are board-only. The recordings cover one pad and one
-amplifier. Recheck the thresholds on other hardware.
+the velocity curve, the gains, the crosstalk filter, and exact text bytes are
+covered natively. ADC timing, actual baud throughput, overrun rate, real
+crosstalk, and analog sensor behavior are board-only. The raw recordings cover
+one pad and one amplifier. The eight-pad pass covers one assembled board.
+Recheck the thresholds and the gains on other hardware.

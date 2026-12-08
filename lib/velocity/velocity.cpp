@@ -99,6 +99,39 @@ uint8_t velocityFromPeak(uint16_t peak) {
                                  : static_cast<uint8_t>(velocity);
 }
 
+uint16_t scalePeak(uint16_t peak, uint16_t gainQ8) {
+  const uint32_t scaled =
+      (static_cast<uint32_t>(peak) * gainQ8 + kUnityGainQ8 / 2u) /
+      kUnityGainQ8;
+  return scaled > kAdcMax ? kAdcMax : static_cast<uint16_t>(scaled);
+}
+
+bool CrosstalkFilter::accept(uint8_t pad, uint64_t micros, uint16_t peak) {
+  uint16_t strongest = 0;
+  for (std::size_t i = 0; i < kCrosstalkMaxPads; ++i) {
+    if (i == pad || !recent_[i].valid) {
+      continue;
+    }
+    // Hits arrive in time order, so the subtraction cannot wrap in practice.
+    const uint64_t ageUs = micros - recent_[i].micros;
+    if (ageUs > kCrosstalkWindowMs * 1000u) {
+      continue;
+    }
+    if (recent_[i].peak > strongest) {
+      strongest = recent_[i].peak;
+    }
+  }
+
+  if (strongest != 0 && static_cast<uint32_t>(peak) * kUnityGainQ8 <
+                            static_cast<uint32_t>(strongest) *
+                                kCrosstalkRatioQ8) {
+    return false;
+  }
+
+  recent_[pad] = {micros, peak, true};
+  return true;
+}
+
 bool HitDetector::push(uint64_t micros, uint16_t raw, Hit &hit) {
   bool emitted = false;
 
@@ -110,7 +143,6 @@ bool HitDetector::push(uint64_t micros, uint16_t raw, Hit &hit) {
     if (micros - captureStartUs_ >= (kPeakWindowMs - 1) * 1000u) {
       hit.micros = captureStartUs_;
       hit.peak = peak_;
-      hit.velocity = velocityFromPeak(peak_);
       capturing_ = false;
       armed_ = false;
       lastHitUs_ = captureStartUs_;
@@ -184,6 +216,8 @@ std::size_t formatMidiHeader(char *out, std::size_t capacity,
     buffer.number(pads[i].midiChannel);
     buffer.text(",note=");
     buffer.number(pads[i].midiNote);
+    buffer.text(",gain_q8=");
+    buffer.number(pads[i].peakGainQ8);
   }
   buffer.put('\n');
   return buffer.finish();

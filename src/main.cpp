@@ -61,6 +61,7 @@ constexpr std::size_t kRingCapacity = 2048;
 static_assert(kRingCapacity > 1, "ring needs at least two slots");
 
 beatpad::SampleRing<kRingCapacity> gSamples;
+beatpad::CrosstalkFilter gCrosstalk;
 std::atomic<uint32_t> gOverruns{0};
 std::atomic<uint32_t> gMissedPeriods{0};
 
@@ -157,6 +158,13 @@ void loop() {
     }
 
     const beatpad::PadConfig &config = beatpad::kPads[sample.pad];
+    const uint16_t calibratedPeak =
+        beatpad::scalePeak(hit.peak, config.peakGainQ8);
+    if (!gCrosstalk.accept(sample.pad, hit.micros, calibratedPeak)) {
+      continue;
+    }
+    const uint8_t velocity = beatpad::velocityFromPeak(calibratedPeak);
+
     // Retrigger safety. The 40 ms hit gate normally leaves a gap, but a slow
     // serial write can still delay the scheduled note-off. Close the old note
     // first so a real MIDI port would never stack two note-ons on one channel.
@@ -168,7 +176,7 @@ void loop() {
     }
 
     const std::size_t length = beatpad::formatMidiNoteOn(
-        line, sizeof(line), config.midiChannel, config.midiNote, hit.velocity,
+        line, sizeof(line), config.midiChannel, config.midiNote, velocity,
         hit.peak, hit.micros);
     writeSerial(line, length);
     state.noteOn = true;

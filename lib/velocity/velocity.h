@@ -35,6 +35,11 @@ inline constexpr uint32_t kMinHitSpacingMs = 40;
 inline constexpr uint16_t kComfortPeak = 3400;
 inline constexpr uint8_t kComfortVelocity = 120;
 inline constexpr uint8_t kMaxVelocity = 127;
+// The ADC is 12-bit. Gain correction saturates here, not at 65535.
+inline constexpr uint16_t kAdcMax = 4095;
+// Fixed-point gain scale for the per-pad sensitivity correction. 256 is
+// unity; 492 is 1.923.
+inline constexpr uint16_t kUnityGainQ8 = 256;
 // Keep 5 to 10 percent of the velocity range as headroom above the hardest
 // comfortable tap. 7 of 127 steps is 5.5 percent.
 static_assert(kComfortVelocity < kMaxVelocity,
@@ -47,7 +52,6 @@ static_assert(kMaxVelocity - kComfortVelocity <= 13,
 struct Hit {
   uint64_t micros;   // Time of the row that crossed the attack threshold.
   uint16_t peak;     // Largest raw value in the peak window.
-  uint8_t velocity;  // MIDI velocity computed from peak.
 };
 
 // Square-root curve from raw peak to MIDI velocity. It keeps soft taps out of
@@ -55,6 +59,10 @@ struct Hit {
 // defined by kHitFloor, kComfortPeak, and kComfortVelocity, so a recalibration
 // only changes those constants.
 uint8_t velocityFromPeak(uint16_t peak);
+
+// Applies one pad's sensitivity gain and saturates at kAdcMax. The result is
+// the gain-corrected peak that velocityFromPeak() consumes.
+uint16_t scalePeak(uint16_t peak, uint16_t gainQ8);
 
 // Converts the 1 kHz peak-row stream into hits. One instance owns all state;
 // call push() once per row in time order. push() returns true and fills `hit`
@@ -72,6 +80,32 @@ class HitDetector {
   uint16_t peak_ = 0;
 };
 
+// Mechanical crosstalk from one pad reaches the other pads. In the eight-pad
+// recording it arrived 2..11 ms after the source attack with 4..17 percent of
+// the source peak. Suppress a hit only when another pad accepted a stronger
+// hit in the previous 20 ms and this hit is below 20 percent of the strongest
+// such hit. Isolated soft taps and chords with comparable force pass. A
+// deliberate chord note below 20 percent of the loudest note is suppressed.
+inline constexpr uint32_t kCrosstalkWindowMs = 20;
+inline constexpr uint16_t kCrosstalkRatioQ8 = 51;  // 0.1992
+inline constexpr std::size_t kCrosstalkMaxPads = 16;
+
+class CrosstalkFilter {
+ public:
+  // Call once per completed hit, in hit order, with the gain-corrected peak.
+  // Returns false when the hit is crosstalk. Accepted hits become references
+  // for later hits.
+  bool accept(uint8_t pad, uint64_t micros, uint16_t peak);
+
+ private:
+  struct RecentHit {
+    uint64_t micros;
+    uint16_t peak;
+    bool valid;
+  };
+  RecentHit recent_[kCrosstalkMaxPads] = {};
+};
+
 // One piezo input and the MIDI event it produces. The channel is one-based to
 // match the text format, not the zero-based MIDI wire value. The routing table
 // lives in include/pads.h so the physical layout can be remapped there.
@@ -80,13 +114,14 @@ struct PadConfig {
   uint8_t adcChannel;
   uint8_t midiChannel;
   uint8_t midiNote;
+  uint16_t peakGainQ8;  // 256 is unity.
 };
 
 // Longest mock MIDI line:
 // "midi,note_on,ch=10,note=38,velocity=127,peak=4095,time_us=" plus 20 digits
 // and a newline. 128 bytes leaves room for the NUL and future fields.
 inline constexpr std::size_t kMidiLineCapacity = 128;
-// Banner plus one line per pad. Eight lines of at most 44 bytes plus the
+// Banner plus one line per pad. Eight lines of at most 54 bytes plus the
 // banner stay below 512, which also leaves room for a renamed field.
 inline constexpr std::size_t kMidiHeaderCapacity = 512;
 

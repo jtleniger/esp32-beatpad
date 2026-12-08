@@ -38,7 +38,8 @@ noise to the master.
   peak builder, and the raw CSV line formatters. Host-testable; keep Arduino
   headers out of it.
 - `lib/velocity/` — Arduino-free hit detector, raw-peak-to-MIDI-velocity curve,
-  and mock MIDI line formatters. Host-testable; keep Arduino headers out of it.
+  per-pad gain correction, crosstalk filter, and mock MIDI line formatters.
+  Host-testable; keep Arduino headers out of it.
 - `src/main.cpp` — board glue: ADC setup, the core-0 sampling task that scans
   all pads, the ring consumer that routes each sample to its pad's 1 ms peak
   builder, the per-pad hit detectors that print note-on and note-off lines, and
@@ -56,9 +57,9 @@ noise to the master.
 
 - **The mock MIDI format is the current serial contract:** one text line per
   note-on, one per note-off, plus `#` metadata, overrun, and missed-period
-  comments. The pad's channel and note come from `include/pads.h`. Do not
-  change the fields without changing `lib/velocity`, the tests, and the docs.
-  The raw `time_us,raw,crc8` format remains in `lib/capture` and
+  comments. The pad's channel, note, and peak gain come from `include/pads.h`.
+  Do not change the fields without changing `lib/velocity`, the tests, and the
+  docs. The raw `time_us,raw,crc8` format remains in `lib/capture` and
   `tools/record.py` for raw captures, but `src/main.cpp` no longer streams it.
 - **Sampling and serial I/O must stay decoupled.** `Serial.write` blocks when
   the UART TX buffer is full; sampling in the same loop would leave holes in the

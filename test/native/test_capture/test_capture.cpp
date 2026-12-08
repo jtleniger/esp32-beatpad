@@ -1,5 +1,6 @@
 // capture.h tests: ring-buffer ordering/capacity and the CSV line formats.
 #include <capture.h>
+#include <crc.h>
 #include <unity.h>
 
 #include <cstdint>

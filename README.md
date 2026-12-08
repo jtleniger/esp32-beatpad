@@ -5,17 +5,19 @@ drum pads. Each piezo disc makes a voltage when you tap it. One task scans all
 eight inputs in a fixed rotation and samples each input 1000 times per second
 (8000 conversions per second in total). Each pad has its own 1 ms peak builder
 and hit detector. A hit detector uses the sharp attack to find a tap, measures
-the peak in the next 6 ms, and turns the peak into MIDI velocity. This build
-prints mock MIDI events over USB serial. It does not link a MIDI library yet.
+the peak in the next 6 ms, and turns the peak into MIDI velocity.
 
-The input pins and the MIDI channel and note for each pad are in
-[`include/pads.h`](include/pads.h). Reorder that table, or change its channel
-and note fields, to match the physical layout.
+The firmware sends framed MIDI messages over USB serial. The reference receiver
+in [`tools/beatpad-midi`](tools/beatpad-midi) reads the serial port and sends
+the messages to a MIDI port. All pads play on MIDI channel 10, the General MIDI
+percussion channel, and each pad uses a different drum note. The input pins,
+notes, and gains are in [`include/pads.h`](include/pads.h).
 
 Recordings from one sensor were used to design the hit detector and the
 velocity map. A later pass over the assembled eight-pad board set the per-pad
 gain correction and the crosstalk limits. The analysis and the tuning values
-are in [`docs/velocity.md`](docs/velocity.md).
+are in [`docs/velocity.md`](docs/velocity.md). The serial format is in
+[`docs/serial-protocol.md`](docs/serial-protocol.md).
 
 ## Hardware
 
@@ -25,11 +27,17 @@ are in [`docs/velocity.md`](docs/velocity.md).
   [`PINS.md`](PINS.md) and in `include/pads.h`.
 - ADC (analog-to-digital converter): 12-bit. Raw values are 0 to 4095.
 
-GPIO4, GPIO15, GPIO13, GPIO12, and GPIO25 are ADC2 pins. They work here because
-the firmware does not start Wi-Fi or Bluetooth. Do not enable either radio
-without moving those inputs to ADC1 pins.
+The original ESP32 has no USB device controller. Its USB connector goes to a
+USB-to-serial bridge, so the board cannot present itself as a USB MIDI device.
+Five pads use ADC2 pins. The ESP32 radio uses ADC2, so ADC2 reads fail while
+Wi-Fi or Bluetooth is active. A host program is therefore the practical MIDI
+path: the board sends events over the serial bridge, and the host sends MIDI to
+a virtual or hardware port.
 
-## Build and test
+GPIO4, GPIO15, GPIO13, GPIO12, and GPIO25 are ADC2 pins. Do not enable either
+radio without moving those inputs to ADC1 pins.
+
+## Build and test the firmware
 
 This project uses PlatformIO Core from the per-user virtual environment. Add it
 to `PATH` before you start PlatformIO:
@@ -60,43 +68,94 @@ The first build for `esp32dev` downloads the Espressif toolchain and the
 Arduino framework. The host tests do not need the board. Upload and serial
 input need the board.
 
-## Run and observe
+## Build the receiver
 
-Start the serial monitor at the firmware baud rate:
+The receiver is a Rust program. Install current stable Rust with rustup. On
+Debian or Ubuntu, install the ALSA development headers before the first
+build:
 
 ```bash
-pio device monitor -e esp32dev
+sudo apt install build-essential libasound2-dev
+cd tools/beatpad-midi
+cargo build --release
 ```
 
-The boot header has one line for each configured pad:
+On Windows, install the Rust toolchain with rustup. The build uses the native
+Windows MIDI API and needs no extra C library. Windows has no native virtual
+MIDI ports. Install a loopback driver such as [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html)
+so the receiver has a port to connect to.
 
-```text
-# beatpad midi mock v2
-# pads=8,rate_hz=1000,row_hz=1000
-# pad=0,pin=4,adc_ch=0,channel=1,note=38,gain_q8=259
-# pad=1,pin=15,adc_ch=3,channel=2,note=38,gain_q8=492
-# pad=2,pin=13,adc_ch=4,channel=3,note=38,gain_q8=256
-# pad=3,pin=12,adc_ch=5,channel=4,note=38,gain_q8=275
-# pad=4,pin=25,adc_ch=8,channel=5,note=38,gain_q8=247
-# pad=5,pin=34,adc_ch=6,channel=6,note=38,gain_q8=237
-# pad=6,pin=33,adc_ch=5,channel=7,note=38,gain_q8=268
-# pad=7,pin=32,adc_ch=4,channel=8,note=38,gain_q8=257
+Run the receiver tests with this command:
+
+```bash
+cd tools/beatpad-midi
+cargo test
 ```
 
-Tap a pad. The firmware prints one note-on line for each hit and a note-off
-line 30 ms later. The channel identifies the pad:
+## Run the receiver
 
-```text
-midi,note_on,ch=6,note=38,velocity=96,peak=1234,time_us=1234000
-midi,note_off,ch=6,note=38,velocity=0,time_us=1264000
+List the serial and MIDI ports first:
+
+```bash
+./target/release/beatpad-midi --list
 ```
 
-The default table gives pad 0 to pad 7 the one-based MIDI channels 1 to 8.
-Change the table if your MIDI target expects a different map. The text uses
-one-based channel numbers, which is the usual convention outside the wire
-format.
+On Linux, start the receiver on the board's serial port:
 
-`gain_q8` is the per-pad sensitivity correction. 256 is unity; pad 1 uses 492
+```bash
+./target/release/beatpad-midi --port /dev/ttyUSB0
+```
+
+The receiver creates a virtual ALSA MIDI port named `Beatpad`. Connect your DAW
+or MIDI monitor to that port. If the DAW does not connect automatically, use
+`aconnect` or the connection tool of the DAW.
+
+Windows does not have a built-in virtual MIDI port. FL Studio cannot open the
+COM port directly. Use loopMIDI or a hardware MIDI interface.
+
+To send MIDI to FL Studio with loopMIDI:
+
+1. Install loopMIDI.
+2. Start loopMIDI and create a port named `Beatpad`.
+3. Run the receiver and name that port. If `Beatpad` is the only MIDI output,
+   you can omit `--midi`. Use `--list` to see the exact port names.
+
+   ```powershell
+   .\target\release\beatpad-midi.exe --port COM3 --midi "Beatpad"
+   ```
+
+4. In FL Studio, open Options > MIDI settings.
+5. Enable the `Beatpad` input port.
+6. Route MIDI channel 10 to a drum plugin or sampler.
+
+The `--dump` option prints each MIDI message as hex instead of opening a MIDI
+port. Use `--verbose` to print each note event and each parser error. Press
+Ctrl-C to stop. The receiver sends All Notes Off on every MIDI channel.
+
+The default serial rate is 460800 baud. Use `--baud` if you change the firmware
+rate in `src/main.cpp`.
+
+## Pad notes and gains
+
+The default map is a standard eight-piece drum kit on GM channel 10:
+
+| Pad | GM note | Drum sound |
+| --- | --- | --- |
+| 0 | 36 | Bass Drum 1 |
+| 1 | 38 | Acoustic Snare |
+| 2 | 42 | Closed Hi-Hat |
+| 3 | 46 | Open Hi-Hat |
+| 4 | 45 | Low Tom |
+| 5 | 47 | Low-Mid Tom |
+| 6 | 50 | High Tom |
+| 7 | 49 | Crash Cymbal 1 |
+
+The map is a starting point, not a claim about the physical pad order. Change
+the notes in `include/pads.h` to match how you mounted the pads. The GM
+percussion range is 35 to 81. The receiver uses one channel, so notes separate
+the pads.
+
+`gain_q8` is the per-pad sensitivity correction. 256 is unity. Pad 1 uses 492
 because its piezo or mounting is about 1.9 times less sensitive than the rest.
 The firmware multiplies each raw peak by this gain before it computes velocity.
 The values come from an equal-force pass over the assembled board. Re-measure
@@ -107,20 +166,22 @@ A crosstalk filter drops a hit when another pad reported a hit in the previous
 removes the small echoes that a hard tap sends to the other pads. Isolated soft
 taps and chords with comparable force still pass.
 
-## Mock MIDI format
+## Serial protocol
 
-Each data line is CSV-like text. Lines that start with `#` are comments.
+Every message is a frame with two sync bytes, a version, a type, a length, a
+payload, and a CRC-8. MIDI frames carry one complete MIDI channel-voice
+message. Log frames carry boot information and overrun counters. The receiver
+can start in the middle of a stream and can recover from a damaged frame.
 
-- `midi,note_on,ch=C,note=N,velocity=V,peak=P,time_us=T`: A hit started at
-  time `T` in microseconds since boot. `V` is the MIDI velocity, 1 to 127,
-  computed from the gain-corrected peak. `P` is the raw ADC peak.
-- `midi,note_off,ch=C,note=N,velocity=0,time_us=T`: The note ended at time
-  `T`. The current delay is 30 ms after the hit.
-- `# overrun,total=N,time_us=T`: The serial writer fell behind. The count `N`
-  shows how many samples the firmware dropped up to time `T`.
-- `# missed,total=N,time_us=T`: The ADC task itself lost time and skipped `N`
-  sample slots. A rising `missed` count points at the firmware or the
-  scheduler, not the serial link.
+A note-on frame for pad 0 at velocity 96 is:
+
+```text
+A5 5A 01 01 03 99 24 60 3F
+```
+
+`99` is note-on on wire channel 9 (one-based channel 10), `24` is note 36, and
+`60` is velocity 96. The full frame layout, the CRC definition, and the log
+messages are in [`docs/serial-protocol.md`](docs/serial-protocol.md).
 
 The hit detector needs a sharp rise of at least 100 counts in one 1 ms row. It
 then measures the largest value in the next 6 ms. The hit time is the time of
@@ -145,7 +206,7 @@ happen at most about 20 times per second, but its rising edge lasts less than a
 millisecond. The one-pad build sampled at 4 kHz and kept the maximum of each
 group of four. With eight inputs on the same ADC, one conversion per input per
 millisecond is the practical limit, so each row now holds a single conversion.
-A very fast attack can peak between conversions and read slightly low; recheck
+A very fast attack can peak between conversions and read slightly low. Recheck
 the velocity map if that matters for your pads.
 
 A lock-free ring buffer (one writer, one reader, no lock) holds 2048 samples,
@@ -153,7 +214,7 @@ about 256 ms at the 8 kHz aggregate rate. It connects the ADC task to the
 Arduino loop. The loop sends each sample to the peak builder for its pad and
 runs that pad's hit detector. It then applies the pad's gain and the crosstalk
 filter. The sampling path and the serial path stay separate because
-`Serial.write` blocks when the UART TX buffer is full. Sparse MIDI lines do not
+`Serial.write` blocks when the UART TX buffer is full. Sparse MIDI frames do not
 block for long, but the split keeps the sampler correct if a port or a host
 stalls.
 
@@ -167,8 +228,8 @@ more power than a low-power design because capture accuracy has priority.
 The `readings/` directory holds the raw captures used to tune the detector and
 the velocity curve, plus the eight-pad MIDI pass used for the gain and
 crosstalk calibration. Git ignores this directory. `tools/record.py` records
-the older raw CSV format (`time_us,raw,crc8`). It does not parse the mock MIDI
-lines from the current firmware.
+the older raw CSV format (`time_us,raw,crc8`). It does not parse the framed
+MIDI protocol from the current firmware.
 
 The raw formatters remain in `lib/capture` and have host tests. They document
 the capture format and are ready for a future switch or a separate raw-capture
@@ -177,8 +238,12 @@ build.
 ## Verification limits
 
 Host tests and an `esp32dev` compile are the available checks. Detector state,
-the velocity curve, the gains, the crosstalk filter, and exact text bytes are
-covered natively. ADC timing, actual baud throughput, overrun rate, real
-crosstalk, and analog sensor behavior are board-only. The raw recordings cover
-one pad and one amplifier. The eight-pad pass covers one assembled board.
-Recheck the thresholds and the gains on other hardware.
+the velocity curve, the gains, the crosstalk filter, and exact frame bytes are
+covered natively. The receiver parser also has host tests. A pseudo-terminal
+test can run the full receiver without a board, but it does not test ALSA,
+WinMM, or a real MIDI device.
+
+ADC timing, actual baud throughput, overrun rate, real crosstalk, and analog
+sensor behavior are board-only. The raw recordings cover one pad and one
+amplifier. The eight-pad pass covers one assembled board. Recheck the
+thresholds and the gains on other hardware.

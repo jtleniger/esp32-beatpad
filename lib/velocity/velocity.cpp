@@ -24,62 +24,6 @@ uint32_t integerSqrt(uint32_t value) {
   return result;
 }
 
-// Bounded text writer. It mirrors the capture formatter: on overflow the
-// buffer becomes an empty string, so a partial line never reaches the link.
-class LineBuffer {
- public:
-  LineBuffer(char *data, std::size_t capacity)
-      : data_(data), capacity_(capacity), size_(0), overflow_(false) {
-    if (capacity_ > 0) {
-      data_[0] = '\0';
-    }
-  }
-
-  void put(char c) {
-    if (size_ + 1 < capacity_) {
-      data_[size_++] = c;
-    } else {
-      overflow_ = true;
-    }
-  }
-
-  void text(const char *text) {
-    while (*text != '\0') {
-      put(*text++);
-    }
-  }
-
-  void number(uint64_t value) {
-    char digits[20];
-    std::size_t count = 0;
-    do {
-      digits[count++] = static_cast<char>('0' + value % 10);
-      value /= 10;
-    } while (value != 0);
-    while (count > 0) {
-      put(digits[--count]);
-    }
-  }
-
-  std::size_t finish() {
-    if (capacity_ == 0) {
-      return 0;
-    }
-    if (overflow_) {
-      data_[0] = '\0';
-      return 0;
-    }
-    data_[size_] = '\0';
-    return size_;
-  }
-
- private:
-  char *data_;
-  std::size_t capacity_;
-  std::size_t size_;
-  bool overflow_;
-};
-
 }  // namespace
 
 uint8_t velocityFromPeak(uint16_t peak) {
@@ -162,65 +106,6 @@ bool HitDetector::push(uint64_t micros, uint16_t raw, Hit &hit) {
 
   previousRaw_ = raw;
   return emitted;
-}
-
-std::size_t formatMidiNoteOn(char *out, std::size_t capacity, uint8_t channel,
-                             uint8_t note, uint8_t velocity, uint16_t peak,
-                             uint64_t micros) {
-  LineBuffer buffer(out, capacity);
-  buffer.text("midi,note_on,ch=");
-  buffer.number(channel);
-  buffer.text(",note=");
-  buffer.number(note);
-  buffer.text(",velocity=");
-  buffer.number(velocity);
-  buffer.text(",peak=");
-  buffer.number(peak);
-  buffer.text(",time_us=");
-  buffer.number(micros);
-  buffer.put('\n');
-  return buffer.finish();
-}
-
-std::size_t formatMidiNoteOff(char *out, std::size_t capacity, uint8_t channel,
-                              uint8_t note, uint64_t micros) {
-  LineBuffer buffer(out, capacity);
-  buffer.text("midi,note_off,ch=");
-  buffer.number(channel);
-  buffer.text(",note=");
-  buffer.number(note);
-  buffer.text(",velocity=0,time_us=");
-  buffer.number(micros);
-  buffer.put('\n');
-  return buffer.finish();
-}
-
-std::size_t formatMidiHeader(char *out, std::size_t capacity,
-                             const PadConfig *pads, std::size_t padCount,
-                             uint32_t padRateHz, uint32_t rowRateHz) {
-  LineBuffer buffer(out, capacity);
-  buffer.text("# beatpad midi mock v2\n# pads=");
-  buffer.number(padCount);
-  buffer.text(",rate_hz=");
-  buffer.number(padRateHz);
-  buffer.text(",row_hz=");
-  buffer.number(rowRateHz);
-  for (std::size_t i = 0; i < padCount; ++i) {
-    buffer.text("\n# pad=");
-    buffer.number(i);
-    buffer.text(",pin=");
-    buffer.number(pads[i].pin);
-    buffer.text(",adc_ch=");
-    buffer.number(pads[i].adcChannel);
-    buffer.text(",channel=");
-    buffer.number(pads[i].midiChannel);
-    buffer.text(",note=");
-    buffer.number(pads[i].midiNote);
-    buffer.text(",gain_q8=");
-    buffer.number(pads[i].peakGainQ8);
-  }
-  buffer.put('\n');
-  return buffer.finish();
 }
 
 }  // namespace beatpad

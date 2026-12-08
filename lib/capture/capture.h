@@ -126,12 +126,6 @@ constexpr std::size_t kEventLineCapacity = 64;
 // The three-line boot banner below, with headroom for future fields.
 constexpr std::size_t kHeaderCapacity = 160;
 
-// CRC-8 (polynomial 0x07, initial value 0x00, no reflection, no final XOR)
-// over the row payload `time_us,raw`. The recorder rejects rows whose trailing
-// checksum does not match, turning silent character corruption into a counted
-// error instead of a plausible but wrong sample.
-uint8_t crc8(const char *data, std::size_t length);
-
 // The recording format is one CSV row per 1 ms peak plus `#` comment lines:
 //   time_us,raw,crc8
 // A formatter returns the number of bytes written (excluding the terminating

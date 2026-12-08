@@ -1,20 +1,17 @@
-// Beat pad firmware: eight piezo ADC inputs to mock MIDI text.
+// Beat pad firmware: eight piezo ADC inputs to framed MIDI over serial.
 //
 // One task scans the pads in a fixed rotation, converting each input at 1 kHz
 // (8 kHz aggregate). Every conversion is stamped and pushed into a lock-free
 // ring. The Arduino loop routes each sample to its pad's 1 ms peak row builder
-// and hit detector, then writes one note-on line per hit and a note-off line
-// 30 ms later. Sampling and serial paths stay separate because Serial.write()
-// blocks once the UART TX buffer is full, and a blocking write inside the
-// sample loop would leave holes in the other pads' waveforms.
+// and hit detector, then writes one framed note-on message per hit and a
+// framed note-off message 30 ms later. Sampling and serial paths stay separate
+// because Serial.write() blocks once the UART TX buffer is full, and a
+// blocking write inside the sample loop would leave holes in the other pads'
+// waveforms.
 //
 // The GPIO, ADC channel, MIDI channel, and note for each input live in
-// include/pads.h.
-//
-// No MIDI library is linked yet. The lines are a readable stand-in for the
-// final note-on and note-off messages:
-//   midi,note_on,ch=1,note=38,velocity=96,peak=1234,time_us=1234000
-//   midi,note_off,ch=1,note=38,velocity=0,time_us=1264000
+// include/pads.h. The frame format is in lib/protocol/protocol.h and
+// docs/serial-protocol.md.
 #include <Arduino.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -23,9 +20,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 #include <capture.h>
 #include <pads.h>
+#include <protocol.h>
 #include <velocity.h>
 
 namespace {
@@ -112,6 +111,13 @@ void writeSerial(const char *data, std::size_t length) {
   }
 }
 
+void writeLog(const char *text) {
+  char frame[beatpad::kSerialMaxFrameSize];
+  const std::size_t length =
+      beatpad::formatLogFrame(frame, sizeof(frame), text);
+  writeSerial(frame, length);
+}
+
 }  // namespace
 
 void setup() {
@@ -123,11 +129,32 @@ void setup() {
     pinMode(pin, INPUT);
   }
 
-  char header[beatpad::kMidiHeaderCapacity];
-  const std::size_t headerLength = beatpad::formatMidiHeader(
-      header, sizeof(header), beatpad::kPads, beatpad::kPadCount,
-      kPadSampleRateHz, kRowRateHz);
-  writeSerial(header, headerLength);
+  // The boot log uses the same frames as note events, so a host parser never
+  // has to switch between text and binary input.
+  writeLog("beatpad serial v1");
+  char text[beatpad::kSerialMaxPayload + 1];
+  int length = snprintf(text, sizeof(text), "pads=%u,channel=%u,row_hz=%u",
+                        static_cast<unsigned>(beatpad::kPadCount),
+                        static_cast<unsigned>(beatpad::kMidiChannel),
+                        static_cast<unsigned>(kRowRateHz));
+  if (length > 0 &&
+      static_cast<std::size_t>(length) <= beatpad::kSerialMaxPayload) {
+    writeLog(text);
+  }
+  for (std::size_t i = 0; i < beatpad::kPadCount; ++i) {
+    const beatpad::PadConfig &config = beatpad::kPads[i];
+    length = snprintf(text, sizeof(text),
+                      "pad=%u,pin=%u,adc_ch=%u,note=%u,gain_q8=%u",
+                      static_cast<unsigned>(i),
+                      static_cast<unsigned>(config.pin),
+                      static_cast<unsigned>(config.adcChannel),
+                      static_cast<unsigned>(config.midiNote),
+                      static_cast<unsigned>(config.peakGainQ8));
+    if (length > 0 &&
+        static_cast<std::size_t>(length) <= beatpad::kSerialMaxPayload) {
+      writeLog(text);
+    }
+  }
 
   // The sampler never blocks, so core 0's idle task would starve and trip the
   // task watchdog. Core 1 (the Arduino loop) keeps its watchdog.
@@ -139,7 +166,7 @@ void loop() {
   static PadState pads[beatpad::kPadCount];
   bool gotSamples = false;
 
-  char line[beatpad::kMidiLineCapacity];
+  char line[beatpad::kMidiFrameCapacity];
   beatpad::Sample sample;
   beatpad::Sample row;
 
@@ -167,17 +194,16 @@ void loop() {
 
     // Retrigger safety. The 40 ms hit gate normally leaves a gap, but a slow
     // serial write can still delay the scheduled note-off. Close the old note
-    // first so a real MIDI port would never stack two note-ons on one channel.
+    // first so a MIDI receiver never sees two note-ons for one note.
     if (state.noteOn) {
-      const std::size_t length = beatpad::formatMidiNoteOff(
-          line, sizeof(line), config.midiChannel, config.midiNote, hit.micros);
+      const std::size_t length = beatpad::formatMidiNoteOffFrame(
+          line, sizeof(line), beatpad::kMidiChannel, config.midiNote);
       writeSerial(line, length);
       state.noteOn = false;
     }
 
-    const std::size_t length = beatpad::formatMidiNoteOn(
-        line, sizeof(line), config.midiChannel, config.midiNote, velocity,
-        hit.peak, hit.micros);
+    const std::size_t length = beatpad::formatMidiNoteOnFrame(
+        line, sizeof(line), beatpad::kMidiChannel, config.midiNote, velocity);
     writeSerial(line, length);
     state.noteOn = true;
     state.noteOffAtUs = hit.micros + kNoteOffDelayUs;
@@ -190,9 +216,8 @@ void loop() {
       continue;
     }
     const beatpad::PadConfig &config = beatpad::kPads[i];
-    const std::size_t length = beatpad::formatMidiNoteOff(
-        line, sizeof(line), config.midiChannel, config.midiNote,
-        state.noteOffAtUs);
+    const std::size_t length = beatpad::formatMidiNoteOffFrame(
+        line, sizeof(line), beatpad::kMidiChannel, config.midiNote);
     writeSerial(line, length);
     state.noteOn = false;
   }
@@ -200,14 +225,14 @@ void loop() {
   const uint32_t overruns = gOverruns.load(std::memory_order_relaxed);
   static uint32_t reportedOverruns = 0;
   static uint64_t lastOverrunReportUs = 0;
-  // One comment per second at most: once the link is behind, adding a line per
-  // loop iteration would only make it worse. The total is cumulative.
+  // One log frame per second at most: once the link is behind, adding a frame
+  // per loop iteration would only make it worse. The total is cumulative.
   if (overruns != reportedOverruns &&
       (lastOverrunReportUs == 0 || nowUs - lastOverrunReportUs >= 1000000)) {
-    char eventLine[beatpad::kEventLineCapacity];
-    const std::size_t length = beatpad::formatOverrunLine(
-        eventLine, sizeof(eventLine), overruns, nowUs);
-    writeSerial(eventLine, length);
+    char eventFrame[beatpad::kSerialMaxFrameSize];
+    const std::size_t length = beatpad::formatOverrunFrame(
+        eventFrame, sizeof(eventFrame), overruns, nowUs);
+    writeSerial(eventFrame, length);
     reportedOverruns = overruns;
     lastOverrunReportUs = nowUs;
   }
@@ -220,10 +245,10 @@ void loop() {
   // serial path.
   if (missed != reportedMissed &&
       (lastMissedReportUs == 0 || nowUs - lastMissedReportUs >= 1000000)) {
-    char eventLine[beatpad::kEventLineCapacity];
-    const std::size_t length = beatpad::formatMissedLine(
-        eventLine, sizeof(eventLine), missed, nowUs);
-    writeSerial(eventLine, length);
+    char eventFrame[beatpad::kSerialMaxFrameSize];
+    const std::size_t length = beatpad::formatMissedFrame(
+        eventFrame, sizeof(eventFrame), missed, nowUs);
+    writeSerial(eventFrame, length);
     reportedMissed = missed;
     lastMissedReportUs = nowUs;
   }

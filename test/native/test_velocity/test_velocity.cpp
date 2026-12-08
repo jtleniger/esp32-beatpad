@@ -1,20 +1,12 @@
 // velocity.h tests: hit detection through the 1 kHz row stream, the velocity
-// curve, and the mock MIDI text lines.
+// curve, the per-pad gain correction, and the crosstalk filter.
 #include <pads.h>
 #include <velocity.h>
 #include <unity.h>
 
 #include <cstdint>
-#include <cstring>
 
 namespace {
-
-char line[beatpad::kMidiHeaderCapacity];
-
-void assertLine(const char *expected, std::size_t actual) {
-  TEST_ASSERT_EQUAL_UINT32(strlen(expected), actual);
-  TEST_ASSERT_EQUAL_STRING(expected, line);
-}
 
 // Feed one row and return whether it completed a hit.
 bool pushRow(beatpad::HitDetector &detector, uint64_t micros, uint16_t raw,
@@ -245,63 +237,6 @@ void testCrosstalkFilterUsesStrongestRecentHit() {
   TEST_ASSERT_FALSE(filter.accept(2, 1002000, 500));
 }
 
-void testFormatMidiNoteOn() {
-  const std::size_t length = beatpad::formatMidiNoteOn(
-      line, sizeof(line), 10, 38, 96, 1234, 1234567);
-  assertLine(
-      "midi,note_on,ch=10,note=38,velocity=96,peak=1234,time_us=1234567\n",
-      length);
-}
-
-void testFormatMidiNoteOff() {
-  const std::size_t length =
-      beatpad::formatMidiNoteOff(line, sizeof(line), 10, 38, 1264567);
-  assertLine("midi,note_off,ch=10,note=38,velocity=0,time_us=1264567\n",
-             length);
-}
-
-void testFormatMidiLineExtremes() {
-  const std::size_t length = beatpad::formatMidiNoteOn(
-      line, sizeof(line), 16, 127, 127, 4095, UINT64_MAX);
-  TEST_ASSERT_EQUAL_UINT32(strlen(line), length);
-  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiLineCapacity, length + 1);
-}
-
-void testFormatMidiRejectsTinyBuffer() {
-  char tiny[16];
-  memset(tiny, 'x', sizeof(tiny));
-  TEST_ASSERT_EQUAL_UINT32(0, beatpad::formatMidiNoteOn(
-                                  tiny, sizeof(tiny), 10, 38, 96, 1234, 1234567));
-  TEST_ASSERT_EQUAL_STRING("", tiny);
-  TEST_ASSERT_EQUAL_UINT32(
-      0, beatpad::formatMidiNoteOff(tiny, sizeof(tiny), 10, 38, 1));
-  TEST_ASSERT_EQUAL_STRING("", tiny);
-}
-
-void testFormatMidiHeader() {
-  const beatpad::PadConfig pads[] = {
-      {34, 6, 10, 38, 256},
-      {33, 5, 11, 39, 300},
-  };
-  const std::size_t length = beatpad::formatMidiHeader(
-      line, sizeof(line), pads, 2, 1000, 1000);
-  assertLine(
-      "# beatpad midi mock v2\n"
-      "# pads=2,rate_hz=1000,row_hz=1000\n"
-      "# pad=0,pin=34,adc_ch=6,channel=10,note=38,gain_q8=256\n"
-      "# pad=1,pin=33,adc_ch=5,channel=11,note=39,gain_q8=300\n",
-      length);
-  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
-}
-
-void testFormatMidiHeaderAllPadsFit() {
-  const std::size_t length = beatpad::formatMidiHeader(
-      line, sizeof(line), beatpad::kPads, beatpad::kPadCount, 1000, 1000);
-  TEST_ASSERT_GREATER_THAN_UINT32(0, length);
-  TEST_ASSERT_LESS_OR_EQUAL_UINT32(beatpad::kMidiHeaderCapacity, length + 1);
-  TEST_ASSERT_NOT_NULL(strstr(line, "# pad=7,"));
-}
-
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(testVelocityFloorAndHeadroom);
@@ -323,11 +258,5 @@ int main(void) {
   RUN_TEST(testCrosstalkFilterAcceptsAtRatioBoundary);
   RUN_TEST(testCrosstalkFilterIgnoresOldHits);
   RUN_TEST(testCrosstalkFilterUsesStrongestRecentHit);
-  RUN_TEST(testFormatMidiNoteOn);
-  RUN_TEST(testFormatMidiNoteOff);
-  RUN_TEST(testFormatMidiLineExtremes);
-  RUN_TEST(testFormatMidiRejectsTinyBuffer);
-  RUN_TEST(testFormatMidiHeader);
-  RUN_TEST(testFormatMidiHeaderAllPadsFit);
   return UNITY_END();
 }

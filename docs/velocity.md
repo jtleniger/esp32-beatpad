@@ -84,16 +84,16 @@ pads differ by up to 1.9x. Pad 1 (GPIO15) is the outlier. The firmware
 multiplies each raw peak by a fixed-point gain before the velocity curve. The
 common target is raw 2600.
 
-| Pad | MIDI channel | Median raw peak | Gain Q8 | Gain | Corrected median |
+| Pad | GM note | Median raw peak | Gain Q8 | Gain | Corrected median |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1 | 2570 | 259 | 1.012 | 2600 |
-| 1 | 2 | 1352 | 492 | 1.922 | 2598 |
-| 2 | 3 | 2596 | 256 | 1.000 | 2596 |
-| 3 | 4 | 2416 | 275 | 1.074 | 2595 |
-| 4 | 5 | 2694.5 | 247 | 0.965 | 2600 |
-| 5 | 6 | 2803.5 | 237 | 0.926 | 2596 |
-| 6 | 7 | 2485 | 268 | 1.047 | 2601 |
-| 7 | 8 | 2594.5 | 257 | 1.004 | 2604 |
+| 0 | 36 | 2570 | 259 | 1.012 | 2600 |
+| 1 | 38 | 1352 | 492 | 1.922 | 2598 |
+| 2 | 42 | 2596 | 256 | 1.000 | 2596 |
+| 3 | 46 | 2416 | 275 | 1.074 | 2595 |
+| 4 | 45 | 2694.5 | 247 | 0.965 | 2600 |
+| 5 | 47 | 2803.5 | 237 | 0.926 | 2596 |
+| 6 | 50 | 2485 | 268 | 1.047 | 2601 |
+| 7 | 49 | 2594.5 | 257 | 1.004 | 2604 |
 
 Before correction, the eight pads produced mean velocities of 74 to 108. After
 correction, every pad's median maps to velocity 105. The remaining spread
@@ -101,8 +101,8 @@ within one pad is the player's own force variation, from 2 to 12 velocity steps
 (standard deviation).
 
 The gains are calibration data for this board. A different piezo, amplifier,
-or mounting changes them. The `peak` field in the MIDI line stays raw; the boot
-header prints `gain_q8` for each pad.
+or mounting changes them. The MIDI frame carries only status, note, and
+velocity. The boot log frame prints `gain_q8` for each pad.
 
 ### Crosstalk
 
@@ -111,8 +111,8 @@ recording has 19 such hits, 23 percent of all note-ons. They arrive 2 to 11 ms
 after the real attack and reach 102 to 256 raw counts (velocity 11 to 28). That
 is at most 19 percent of the source raw peak, or 17 percent after gain
 correction. Pairs seen in the recording:
-ch1 to ch2, ch1 to ch3, ch1 to ch4, ch2 to ch1, ch2 to ch3, ch2 to ch4,
-ch5 to ch7, ch7 to ch5, and ch8 to ch5.
+pad 0 to pad 1, pad 0 to pad 2, pad 0 to pad 3, pad 1 to pad 0, pad 1 to pad 2,
+pad 1 to pad 3, pad 4 to pad 6, pad 6 to pad 4, and pad 7 to pad 4.
 
 `beatpad::CrosstalkFilter` rejects a hit when another pad accepted a stronger
 hit in the previous 20 ms and the new peak is below 20 percent of that

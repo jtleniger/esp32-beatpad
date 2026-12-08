@@ -3,3 +3,4 @@
 readings/
 __pycache__/
 *.pyc
+tools/beatpad-midi/target/

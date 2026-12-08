@@ -106,35 +106,14 @@ class CrosstalkFilter {
   RecentHit recent_[kCrosstalkMaxPads] = {};
 };
 
-// One piezo input and the MIDI event it produces. The channel is one-based to
-// match the text format, not the zero-based MIDI wire value. The routing table
-// lives in include/pads.h so the physical layout can be remapped there.
+// One piezo input and the MIDI note it produces. All pads share the channel in
+// include/pads.h; the note selects the drum sound. The routing table lives
+// there so the physical layout can be remapped without touching the detector.
 struct PadConfig {
   uint8_t pin;
   uint8_t adcChannel;
-  uint8_t midiChannel;
   uint8_t midiNote;
   uint16_t peakGainQ8;  // 256 is unity.
 };
-
-// Longest mock MIDI line:
-// "midi,note_on,ch=10,note=38,velocity=127,peak=4095,time_us=" plus 20 digits
-// and a newline. 128 bytes leaves room for the NUL and future fields.
-inline constexpr std::size_t kMidiLineCapacity = 128;
-// Banner plus one line per pad. Eight lines of at most 54 bytes plus the
-// banner stay below 512, which also leaves room for a renamed field.
-inline constexpr std::size_t kMidiHeaderCapacity = 512;
-
-// Mock MIDI output. The firmware does not link a MIDI library yet, so the
-// events go to serial as text. A formatter returns the number of bytes written
-// and writes an empty string when the buffer is too small.
-std::size_t formatMidiNoteOn(char *out, std::size_t capacity, uint8_t channel,
-                             uint8_t note, uint8_t velocity, uint16_t peak,
-                             uint64_t micros);
-std::size_t formatMidiNoteOff(char *out, std::size_t capacity, uint8_t channel,
-                              uint8_t note, uint64_t micros);
-std::size_t formatMidiHeader(char *out, std::size_t capacity,
-                             const PadConfig *pads, std::size_t padCount,
-                             uint32_t padRateHz, uint32_t rowRateHz);
 
 }  // namespace beatpad

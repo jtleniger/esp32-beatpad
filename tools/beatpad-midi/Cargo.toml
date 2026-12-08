@@ -1,0 +1,13 @@
+[package]
+name = "beatpad-midi"
+version = "0.1.0"
+edition = "2021"
+description = "Serial-to-MIDI bridge for the esp32-beatpad firmware"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ctrlc = "3"
+midir = "0.11"
+serialport = { version = "4", default-features = false }

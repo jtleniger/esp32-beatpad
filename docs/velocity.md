@@ -1,14 +1,17 @@
 # Hit detection and MIDI velocity
 
 This document explains how the firmware turns a piezo waveform into one MIDI
-velocity value. The numbers come from four recordings in `readings/`. That
-directory is not in Git. To tune the algorithm again, record new files with the
-raw-capture firmware and replay them through `beatpad::HitDetector`.
+velocity value. The numbers come from four raw recordings and one eight-pad
+MIDI recording in `readings/`. That directory is not in Git. To tune the
+algorithm again, record new files with the raw-capture firmware and replay them
+through `beatpad::HitDetector`, or record a new MIDI pass with the current
+firmware.
 
-The recordings came from one pad at 4 kHz. The current eight-pad firmware
+The raw recordings came from one pad at 4 kHz. The current eight-pad firmware
 samples every input at 1 kHz, so each 1 ms row holds one conversion instead of
 the peak of four. A very fast attack can read lower than in the recordings.
-Recheck the velocity table after you tune the detector on the real pads.
+Recheck the velocity table after you tune the detector on the real pads. The
+MIDI recording uses the current 1 kHz row stream and the assembled board.
 
 ## What the recordings show
 
@@ -66,6 +69,63 @@ is 47 ms, slightly faster than a 32nd note at 150 BPM (50 ms). All of those
 short gaps return to raw 0 before the next attack, so the idle gate does not
 merge them.
 
+## Eight-pad calibration
+
+`readings/midi-100bpm-quarters-equal-velocity.txt` is one pass over the
+assembled 2x4 pad. The player tapped quarter notes at 100 BPM with a constant
+force, started at the bottom-left pad, and moved counterclockwise. The file has
+83 note-on lines. 64 are real taps: four taps on each pad, 536 to 636 ms apart.
+The other 19 are crosstalk.
+
+### Sensitivity
+
+The median raw peak of each pad comes from its eight real taps. The assembled
+pads differ by up to 1.9x. Pad 1 (GPIO15) is the outlier. The firmware
+multiplies each raw peak by a fixed-point gain before the velocity curve. The
+common target is raw 2600.
+
+| Pad | MIDI channel | Median raw peak | Gain Q8 | Gain | Corrected median |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1 | 2570 | 259 | 1.012 | 2600 |
+| 1 | 2 | 1352 | 492 | 1.922 | 2598 |
+| 2 | 3 | 2596 | 256 | 1.000 | 2596 |
+| 3 | 4 | 2416 | 275 | 1.074 | 2595 |
+| 4 | 5 | 2694.5 | 247 | 0.965 | 2600 |
+| 5 | 6 | 2803.5 | 237 | 0.926 | 2596 |
+| 6 | 7 | 2485 | 268 | 1.047 | 2601 |
+| 7 | 8 | 2594.5 | 257 | 1.004 | 2604 |
+
+Before correction, the eight pads produced mean velocities of 74 to 108. After
+correction, every pad's median maps to velocity 105. The remaining spread
+within one pad is the player's own force variation, from 2 to 12 velocity steps
+(standard deviation).
+
+The gains are calibration data for this board. A different piezo, amplifier,
+or mounting changes them. The `peak` field in the MIDI line stays raw; the boot
+header prints `gain_q8` for each pad.
+
+### Crosstalk
+
+A hard tap sends a smaller copy of the waveform to the other pads. The
+recording has 19 such hits, 23 percent of all note-ons. They arrive 2 to 11 ms
+after the real attack and reach 102 to 256 raw counts (velocity 11 to 28). That
+is at most 19 percent of the source raw peak, or 17 percent after gain
+correction. Pairs seen in the recording:
+ch1 to ch2, ch1 to ch3, ch1 to ch4, ch2 to ch1, ch2 to ch3, ch2 to ch4,
+ch5 to ch7, ch7 to ch5, and ch8 to ch5.
+
+`beatpad::CrosstalkFilter` rejects a hit when another pad accepted a stronger
+hit in the previous 20 ms and the new peak is below 20 percent of that
+strongest hit. The comparison uses gain-corrected peaks. Isolated soft taps
+pass. A 2- or 3-pad chord passes when its pads are within a factor of five of
+each other. A deliberate chord note below 20 percent of the loudest note is
+dropped; play that pad harder if you need it.
+
+The filter runs after hit detection, so a rejected crosstalk hit still uses the
+pad's 40 ms spacing gate. A real hit on the same pad within 40 ms after a
+crosstalk hit can be lost. The recording did not contain that case because its
+taps are 536 ms apart or more.
+
 ## Detector rules
 
 `beatpad::HitDetector` reads the 1 kHz peak rows. It uses these rules:
@@ -88,19 +148,19 @@ idle gate with a model of the expected decay.
 
 ## Velocity curve
 
-`beatpad::velocityFromPeak` maps the peak to MIDI velocity 1 to 127. The curve
-is a square root between the hit floor and the comfort peak. It gives soft taps
-more of the range and compresses the loud end.
+`beatpad::velocityFromPeak` maps the gain-corrected peak to MIDI velocity 1 to
+127. The curve is a square root between the hit floor and the comfort peak. It
+gives soft taps more of the range and compresses the loud end.
 
-- `kHitFloor` = 80. A row at or below 80 maps to velocity 1.
+- `kHitFloor` = 80. A corrected peak at or below 80 maps to velocity 1.
 - `kComfortPeak` = 3400. The hardest comfortable tap in the recordings peaked
-  at 3419.
+  at 3419 after gain correction.
 - `kComfortVelocity` = 120. The hardest comfortable tap maps to 120, not 127.
   The remaining 7 steps are 5.5 percent of the MIDI range.
-- Raw 4095 maps to 127. The ADC cannot report a value above 4095, so a harder
-  hit that clips the ADC also stops at 127.
+- A corrected peak of 4095 maps to 127. The ADC cannot report a value above
+  4095, and the gain correction also saturates there.
 
-| Peak raw | Velocity |
+| Corrected peak | Velocity |
 | --- | --- |
 | 80 | 1 |
 | 144 | 17 |
@@ -121,16 +181,24 @@ calculation, so a peak always gives the same velocity.
 
 ## Recalibration
 
-The thresholds and the comfort point are in `lib/velocity/velocity.h`. Change
-them only with new recordings from the same pad and amplifier. Check these
-values:
+The thresholds, the comfort point, and the crosstalk limits are in
+`lib/velocity/velocity.h`. The per-pad gains are in `include/pads.h`. Change
+them only with new recordings from the same board. Check these values:
 
 1. The largest raw value when the pad is quiet. Keep `kIdleCeiling` above it.
 2. The smallest peak that you want to report. Keep `kHitFloor` below it.
 3. The smallest rise at the start of a tap. Keep `kAttackRise` below it.
-4. The peak of your hardest comfortable tap. Set `kComfortPeak` to that value.
+4. The peak of your hardest comfortable tap. Set `kComfortPeak` to that value
+   after gain correction.
 5. The velocity headroom that you want. Set `kComfortVelocity` below 127. The
    current value leaves 5.5 percent.
+6. The per-pad gains. Tap every pad with the same force, take the median raw
+   peak of each pad, and set `peakGainQ8` to `2600 / median * 256`. The current
+   gains come from `readings/midi-100bpm-quarters-equal-velocity.txt`.
+7. The crosstalk limits. `kCrosstalkRatioQ8` must sit above the strongest
+   crosstalk fraction that you measure. `kCrosstalkWindowMs` must cover the
+   latest crosstalk arrival. The current values are 20 percent and 20 ms.
 
-Run `pio test -e native` after a change. The tests cover the curve, the idle
-gate, a 50 ms tap gap, a late ringdown lobe, and the 40 ms spacing limit.
+Run `pio test -e native` after a change. The tests cover the curve, the gains,
+the idle gate, a 50 ms tap gap, a late ringdown lobe, the 40 ms spacing limit,
+and crosstalk rejection next to comparable chords.

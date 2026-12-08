@@ -110,17 +110,27 @@ The receiver creates a virtual ALSA MIDI port named `Beatpad`. Connect your DAW
 or MIDI monitor to that port. If the DAW does not connect automatically, use
 `aconnect` or the connection tool of the DAW.
 
-On Windows, start a loopback port in loopMIDI, then name it on the command
-line:
+Windows does not have a built-in virtual MIDI port. FL Studio cannot open the
+COM port directly. Use loopMIDI or a hardware MIDI interface.
 
-```powershell
-.\target\release\beatpad-midi.exe --port COM3 --midi "loopMIDI Port"
-```
+To send MIDI to FL Studio with loopMIDI:
 
-If the receiver has only one MIDI output port, `--midi` is optional. The
-`--dump` option prints each MIDI message as hex instead of opening a MIDI port.
-Use `--verbose` to print each note event and each parser error. Press Ctrl-C to
-stop. The receiver sends All Notes Off on every MIDI channel.
+1. Install loopMIDI.
+2. Start loopMIDI and create a port named `Beatpad`.
+3. Run the receiver and name that port. If `Beatpad` is the only MIDI output,
+   you can omit `--midi`. Use `--list` to see the exact port names.
+
+   ```powershell
+   .\target\release\beatpad-midi.exe --port COM3 --midi "Beatpad"
+   ```
+
+4. In FL Studio, open Options > MIDI settings.
+5. Enable the `Beatpad` input port.
+6. Route MIDI channel 10 to a drum plugin or sampler.
+
+The `--dump` option prints each MIDI message as hex instead of opening a MIDI
+port. Use `--verbose` to print each note event and each parser error. Press
+Ctrl-C to stop. The receiver sends All Notes Off on every MIDI channel.
 
 The default serial rate is 460800 baud. Use `--baud` if you change the firmware
 rate in `src/main.cpp`.

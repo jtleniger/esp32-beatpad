@@ -15,9 +15,10 @@ notes, and gains are in [`include/pads.h`](include/pads.h).
 
 Recordings from one sensor were used to design the hit detector and the
 velocity map. A later pass over the assembled eight-pad board set the per-pad
-gain correction and the crosstalk limits. The analysis and the tuning values
-are in [`docs/velocity.md`](docs/velocity.md). The serial format is in
-[`docs/serial-protocol.md`](docs/serial-protocol.md).
+gain correction and the crosstalk limits. The analysis is in
+[`docs/velocity.md`](docs/velocity.md); the knobs you edit are in
+[`lib/velocity/velocity_tuning.h`](lib/velocity/velocity_tuning.h). The serial
+format is in [`docs/serial-protocol.md`](docs/serial-protocol.md).
 
 ## Hardware
 
@@ -188,11 +189,14 @@ then measures the largest value in the next 6 ms. The hit time is the time of
 the row that crossed the threshold, not the time of the later peak. The fixed
 window adds 6 ms of latency.
 
-The peak-to-velocity map is a square root curve. The hardest comfortable tap in
-the recordings peaked at raw 3419 and maps to velocity 120. The remaining 7
-steps give 5.5 percent headroom below 127. The curve saturates at corrected
-peak 4095. The curve, the detector thresholds, and the crosstalk limits are in
-`lib/velocity/velocity.h`.
+The peak-to-velocity map interpolates with a square root between configurable
+anchors. The defaults map the softest detected hit (raw 80) to velocity 15, a
+light tap (raw 200) to 30, a typical relaxed hit (raw 2100) to 100, and the
+hardest comfortable tap (raw 3400) to 120. The remaining 7 steps give 5.5
+percent headroom below 127. The curve saturates at corrected peak 4095. The
+anchors, the detector thresholds, and the crosstalk limits are in
+`lib/velocity/velocity_tuning.h`; edit that file, rebuild, and reflash to tune
+the response.
 
 ## Capture details
 

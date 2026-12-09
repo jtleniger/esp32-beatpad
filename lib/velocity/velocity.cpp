@@ -27,20 +27,33 @@ uint32_t integerSqrt(uint32_t value) {
 }  // namespace
 
 uint8_t velocityFromPeak(uint16_t peak) {
-  if (peak <= kHitFloor) {
-    return 1;
+  constexpr std::size_t last = kVelocityCurvePoints - 1;
+  if (peak <= kVelocityCurve[0].peak) {
+    return kVelocityCurve[0].velocity;
   }
-  // Scale the part above the floor to 0..1,000,000, take the square root to
-  // get 0..~1100, and spread kComfortVelocity - 1 steps over 0..1000. Peaks
-  // above kComfortPeak keep increasing until the clamp at 127.
-  constexpr uint32_t kSpan = kComfortPeak - kHitFloor;
-  const uint32_t scaled =
-      static_cast<uint32_t>(peak - kHitFloor) * 1000000u / kSpan;
-  const uint32_t root = integerSqrt(scaled);
-  const uint32_t velocity =
-      1u + (static_cast<uint32_t>(kComfortVelocity - 1) * root + 500u) / 1000u;
-  return velocity > kMaxVelocity ? kMaxVelocity
-                                 : static_cast<uint8_t>(velocity);
+  if (peak >= kVelocityCurve[last].peak) {
+    return kVelocityCurve[last].velocity;
+  }
+  // Find the segment that contains the peak and spread its velocity range
+  // over a square root of the normalized position. The root is 0..1000, so
+  // one segment stays in 32-bit integer math.
+  for (std::size_t i = 1; i < kVelocityCurvePoints; ++i) {
+    const VelocityPoint &low = kVelocityCurve[i - 1];
+    const VelocityPoint &high = kVelocityCurve[i];
+    if (peak > high.peak) {
+      continue;
+    }
+    const uint32_t scaled =
+        static_cast<uint32_t>(peak - low.peak) * 1000000u /
+        static_cast<uint32_t>(high.peak - low.peak);
+    const uint32_t root = integerSqrt(scaled);
+    const uint32_t velocity =
+        low.velocity +
+        (static_cast<uint32_t>(high.velocity - low.velocity) * root + 500u) /
+            1000u;
+    return static_cast<uint8_t>(velocity);
+  }
+  return kVelocityCurve[last].velocity;
 }
 
 uint16_t scalePeak(uint16_t peak, uint16_t gainQ8) {

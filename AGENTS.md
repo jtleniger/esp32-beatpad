@@ -99,9 +99,9 @@ noise to the master.
   builder makes 1000 rows/s per pad. The serial output is sparse: about one
   note-on and one note-off frame per hit, so the 460800 baud link is lightly
   loaded. Raising `kPadSampleRateHz` changes the slot period and the timing
-  constants in `lib/velocity/velocity.h`; recheck the peak window and the
-  tests. ADC2 inputs (GPIO4, 15, 13, 12, 25) require Wi-Fi and Bluetooth to
-  stay off.
+  constants in `lib/velocity/velocity_tuning.h`; recheck the peak window and
+  the tests. ADC2 inputs (GPIO4, 15, 13, 12, 25) require Wi-Fi and Bluetooth
+  to stay off.
 - `lib/capture` and `lib/protocol` target C++17 without heap use; formatters
   write into caller-supplied buffers and return 0 on truncation.
 - The sampler busy-spins, hence `disableCore0WDT()`. This is deliberate for a

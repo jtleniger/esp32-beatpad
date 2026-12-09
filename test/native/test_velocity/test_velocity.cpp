@@ -20,9 +20,12 @@ extern "C" void setUp(void) {}
 extern "C" void tearDown(void) {}
 
 void testVelocityFloorAndHeadroom() {
-  TEST_ASSERT_EQUAL_UINT8(1, beatpad::velocityFromPeak(0));
-  TEST_ASSERT_EQUAL_UINT8(1, beatpad::velocityFromPeak(beatpad::kHitFloor));
-  TEST_ASSERT_EQUAL_UINT8(120, beatpad::velocityFromPeak(3419));
+  // The softest detected hit maps to velocity 15, not 1. A velocity of 1 to
+  // 10 is effectively silent on room speakers, which is why light taps
+  // disappeared before this curve.
+  TEST_ASSERT_EQUAL_UINT8(15, beatpad::velocityFromPeak(0));
+  TEST_ASSERT_EQUAL_UINT8(15, beatpad::velocityFromPeak(beatpad::kHitFloor));
+  TEST_ASSERT_EQUAL_UINT8(121, beatpad::velocityFromPeak(3419));
   TEST_ASSERT_EQUAL_UINT8(127, beatpad::velocityFromPeak(4095));
   // The hardest comfortable tap keeps 7 of 127 MIDI steps, which is 5.5
   // percent of the velocity range.
@@ -30,12 +33,21 @@ void testVelocityFloorAndHeadroom() {
                                            beatpad::kComfortVelocity);
 }
 
+void testVelocityCurveAnchors() {
+  TEST_ASSERT_EQUAL_UINT8(
+      30, beatpad::velocityFromPeak(beatpad::kCurveLowPeak));
+  TEST_ASSERT_EQUAL_UINT8(
+      100, beatpad::velocityFromPeak(beatpad::kCurveMidPeak));
+  TEST_ASSERT_EQUAL_UINT8(
+      120, beatpad::velocityFromPeak(beatpad::kComfortPeak));
+}
+
 void testVelocityCurveKnownPoints() {
-  TEST_ASSERT_EQUAL_UINT8(20, beatpad::velocityFromPeak(166));
-  TEST_ASSERT_EQUAL_UINT8(49, beatpad::velocityFromPeak(625));
-  TEST_ASSERT_EQUAL_UINT8(78, beatpad::velocityFromPeak(1477));
-  TEST_ASSERT_EQUAL_UINT8(106, beatpad::velocityFromPeak(2689));
-  TEST_ASSERT_EQUAL_UINT8(114, beatpad::velocityFromPeak(3055));
+  TEST_ASSERT_EQUAL_UINT8(28, beatpad::velocityFromPeak(166));
+  TEST_ASSERT_EQUAL_UINT8(63, beatpad::velocityFromPeak(625));
+  TEST_ASSERT_EQUAL_UINT8(87, beatpad::velocityFromPeak(1477));
+  TEST_ASSERT_EQUAL_UINT8(113, beatpad::velocityFromPeak(2689));
+  TEST_ASSERT_EQUAL_UINT8(117, beatpad::velocityFromPeak(3055));
 }
 
 void testVelocityIsMonotonic() {
@@ -70,7 +82,7 @@ void testScalePeakEqualizesPadSensitivity() {
         beatpad::scalePeak(raw[i], beatpad::kPads[i].peakGainQ8);
     TEST_ASSERT_LESS_OR_EQUAL_UINT16(2610, corrected);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT16(2590, corrected);
-    TEST_ASSERT_EQUAL_UINT8(105, beatpad::velocityFromPeak(corrected));
+    TEST_ASSERT_EQUAL_UINT8(112, beatpad::velocityFromPeak(corrected));
   }
 }
 
@@ -240,6 +252,7 @@ void testCrosstalkFilterUsesStrongestRecentHit() {
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(testVelocityFloorAndHeadroom);
+  RUN_TEST(testVelocityCurveAnchors);
   RUN_TEST(testVelocityCurveKnownPoints);
   RUN_TEST(testVelocityIsMonotonic);
   RUN_TEST(testScalePeakUnityGainAndAttenuation);

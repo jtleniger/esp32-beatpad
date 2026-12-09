@@ -21,10 +21,10 @@ conversions. The current eight-pad firmware produces one conversion per row.
 
 | File | Length | Hits | Gap between hits | Peak raw | Velocity |
 | --- | --- | --- | --- | --- | --- |
-| `hard-taps.csv` | 9.8 s | 13 | 476 to 541 ms | 1477 to 3419 | 78 to 120 |
-| `slow-taps.csv` | 27.8 s | 34 | 626 to 816 ms | 625 to 3250 | 49 to 117 |
-| `fast-taps.csv` | 29.9 s | 161 | 47 to 453 ms | 144 to 2899 | 17 to 111 |
-| `real-world-use.csv` | 30.0 s | 112 | 65 to 670 ms | 166 to 2791 | 20 to 108 |
+| `hard-taps.csv` | 9.8 s | 13 | 476 to 541 ms | 1477 to 3419 | 87 to 121 |
+| `slow-taps.csv` | 27.8 s | 34 | 626 to 816 ms | 625 to 3250 | 63 to 119 |
+| `fast-taps.csv` | 29.9 s | 161 | 47 to 453 ms | 144 to 2899 | 26 to 116 |
+| `real-world-use.csv` | 30.0 s | 112 | 65 to 670 ms | 166 to 2791 | 28 to 115 |
 
 The values in the table are the output of the current detector. The four files
 have different playing styles, so they also show the range that the map must
@@ -95,10 +95,10 @@ common target is raw 2600.
 | 6 | 50 | 2485 | 268 | 1.047 | 2601 |
 | 7 | 49 | 2594.5 | 257 | 1.004 | 2604 |
 
-Before correction, the eight pads produced mean velocities of 74 to 108. After
-correction, every pad's median maps to velocity 105. The remaining spread
-within one pad is the player's own force variation, from 2 to 12 velocity steps
-(standard deviation).
+Before correction, the eight pads produced mean velocities of about 84 to 114.
+After correction, every pad's median maps to velocity 112. The remaining spread
+within one pad is the player's own force variation, from about 1 to 10 velocity
+steps (standard deviation).
 
 The gains are calibration data for this board. A different piezo, amplifier,
 or mounting changes them. The MIDI frame carries only status, note, and
@@ -131,7 +131,11 @@ taps are 536 ms apart or more.
 `beatpad::HitDetector` reads the 1 kHz peak rows. It uses these rules:
 
 1. Start a hit when the pad is armed, the row is at least `kHitFloor` (80), and
-   the row is at least `kAttackRise` (100) above the previous row.
+   the row is at least `kAttackRise` (100) above the previous row. With the
+   default values the rise test is the binding one: a row that is 100 counts
+   above the previous row is always above 80. Lower `kAttackRise` first if
+   light attacks are missed; `kHitFloor` only becomes a separate gate when it
+   is above `kAttackRise`.
 2. Measure the largest row in the next 6 ms. This is `kPeakWindowMs`. The
    window covers every observed main peak and costs 6 ms of latency.
 3. Convert that peak to velocity and emit one hit.
@@ -149,53 +153,82 @@ idle gate with a model of the expected decay.
 ## Velocity curve
 
 `beatpad::velocityFromPeak` maps the gain-corrected peak to MIDI velocity 1 to
-127. The curve is a square root between the hit floor and the comfort peak. It
-gives soft taps more of the range and compresses the loud end.
+127 through the anchors in `lib/velocity/velocity_tuning.h`. Between two
+anchors the curve uses a square root, so soft taps get more of the MIDI range
+than a straight line would give them. The calculation uses integer math. The
+host tests and the ESP32 use the same calculation, so a peak always gives the
+same velocity.
 
-- `kHitFloor` = 80. A corrected peak at or below 80 maps to velocity 1.
-- `kComfortPeak` = 3400. The hardest comfortable tap in the recordings peaked
-  at 3419 after gain correction.
-- `kComfortVelocity` = 120. The hardest comfortable tap maps to 120, not 127.
-  The remaining 7 steps are 5.5 percent of the MIDI range.
-- A corrected peak of 4095 maps to 127. The ADC cannot report a value above
-  4095, and the gain correction also saturates there.
+The default anchors are:
+
+| Anchor | Corrected peak | Velocity | Why |
+| --- | --- | --- | --- |
+| Softest hit | 80 | 15 | `kHitFloor`; below 15 a tap is often inaudible on room speakers |
+| Light tap | 200 | 30 | lifts the bottom of the range |
+| Typical relaxed hit | 2100 | 100 | median of `real-world-use.csv` |
+| Hardest comfortable | 3400 | 120 | 7 steps of headroom below 127 |
+| ADC clip | 4095 | 127 | gain correction and ADC saturate here |
+
+The curve starts at velocity 15, not 1. This is deliberate. MIDI velocity 1 to
+10 is very quiet or silent on many samplers and room speakers, so a soft tap
+that only reached raw 80 to 100 used to disappear. A corrected peak at or below
+the first anchor maps to its velocity; the detector does not emit peaks below
+`kHitFloor`.
+
+`kCurveMidPeak` and `kCurveMidVelocity` are the main tuning knob. Set them to
+your own typical peak and the velocity you want there. The default 2100 is the
+median peak of the relaxed playing in `real-world-use.csv`, and 100 is
+middle-high in the 1 to 127 range. Raise the low anchors to lift ghost
+notes; lower them to hold the soft end back. Moving the middle velocities
+toward `kComfortVelocity` compresses the dynamic range; moving them toward the
+first anchor restores it.
 
 | Corrected peak | Velocity |
 | --- | --- |
-| 80 | 1 |
-| 144 | 17 |
-| 166 | 20 |
-| 273 | 30 |
-| 500 | 43 |
-| 625 | 49 |
-| 1000 | 64 |
-| 1477 | 78 |
-| 2000 | 91 |
-| 2689 | 106 |
-| 3055 | 114 |
+| 80 | 15 |
+| 144 | 26 |
+| 166 | 28 |
+| 273 | 44 |
+| 500 | 58 |
+| 625 | 63 |
+| 1000 | 75 |
+| 1477 | 87 |
+| 2000 | 98 |
+| 2100 | 100 |
+| 2689 | 113 |
+| 3055 | 117 |
 | 3400 | 120 |
 | 4095 | 127 |
 
-The curve uses integer math. The host tests and the ESP32 use the same
-calculation, so a peak always gives the same velocity.
+The previous single square-root curve mapped 2100 to 94 and the softest
+recorded hit at 166 to 20. The new anchors lift those to 100 and 28 while
+keeping the same 7-step headroom above the hardest comfortable tap.
 
 ## Recalibration
 
-The thresholds, the comfort point, and the crosstalk limits are in
-`lib/velocity/velocity.h`. The per-pad gains are in `include/pads.h`. Change
-them only with new recordings from the same board. Check these values:
+The detector thresholds, velocity anchors, and crosstalk limits are in
+`lib/velocity/velocity_tuning.h`. The per-pad gains are in `include/pads.h`.
+Change them only with new recordings from the same board. Check these values:
 
 1. The largest raw value when the pad is quiet. Keep `kIdleCeiling` above it.
-2. The smallest peak that you want to report. Keep `kHitFloor` below it.
+2. The smallest peak that you want to report. Keep `kHitFloor` below it. If
+   light taps are missed, lower `kAttackRise` first: the trigger is a rise
+   test, and `kHitFloor` does nothing while `kAttackRise` is at least
+   `kHitFloor`.
 3. The smallest rise at the start of a tap. Keep `kAttackRise` below it.
-4. The peak of your hardest comfortable tap. Set `kComfortPeak` to that value
+4. The velocity for the softest hit. Raise `kCurveFloorVelocity` if ghost notes
+   are still inaudible.
+5. The peak and velocity of a typical relaxed hit. Set `kCurveMidPeak` to the
+   median gain-corrected peak and `kCurveMidVelocity` to the velocity you want
+   there.
+6. The peak of your hardest comfortable tap. Set `kComfortPeak` to that value
    after gain correction.
-5. The velocity headroom that you want. Set `kComfortVelocity` below 127. The
+7. The velocity headroom that you want. Set `kComfortVelocity` below 127. The
    current value leaves 5.5 percent.
-6. The per-pad gains. Tap every pad with the same force, take the median raw
+8. The per-pad gains. Tap every pad with the same force, take the median raw
    peak of each pad, and set `peakGainQ8` to `2600 / median * 256`. The current
    gains come from `readings/midi-100bpm-quarters-equal-velocity.txt`.
-7. The crosstalk limits. `kCrosstalkRatioQ8` must sit above the strongest
+9. The crosstalk limits. `kCrosstalkRatioQ8` must sit above the strongest
    crosstalk fraction that you measure. `kCrosstalkWindowMs` must cover the
    latest crosstalk arrival. The current values are 20 percent and 20 ms.
 
